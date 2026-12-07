@@ -1,0 +1,160 @@
+// カードラッシュの買取価格を全ページ取得し、前回との差分を記録する。
+//   data/cards.json    … 今の全カード（アプリが読む）
+//   data/history.json  … カードごとの価格の推移（値段が変わったときだけ追記）
+//   data/changes.json  … 値上がり・値下がり・新着・掲載終了のログ（直近 KEEP_DAYS 日）
+//   data/meta.json     … 最終取得時刻など
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+const DATA_DIR = process.env.DATA_DIR || 'data';
+const KEEP_DAYS = 30;
+const WAIT_MS = 1500; // ページの間をあけてサイトに負担をかけない
+const UA = 'Mozilla/5.0 (compatible; card-price-lens/1.0)';
+
+const BASE = 'https://cardrush.media/onepiece/buying_prices';
+function pageUrl(page) {
+  const q = new URLSearchParams();
+  q.set('displayMode', 'リスト');
+  q.set('limit', '100');
+  q.set('page', String(page));
+  q.set('sort[key]', 'amount');
+  q.set('sort[order]', 'desc');
+  q.append('associations[]', 'ocha_product');
+  q.append('to_json_option[except][]', 'original_image_source');
+  q.append('to_json_option[except][]', 'created_at');
+  q.append('to_json_option[include][ocha_product][only][]', 'id');
+  q.append('to_json_option[include][ocha_product][methods][]', 'image_source');
+  q.append('display_category[]', '最新弾');
+  q.append('display_category[]', '通常弾');
+  q.append('is_hot[]', 'true');
+  q.append('is_hot[]', 'false');
+  return `${BASE}?${q}`;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function fetchPage(page) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch(pageUrl(page), { headers: { 'User-Agent': UA, 'Accept-Language': 'ja' } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const html = await res.text();
+      const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+      if (!m) throw new Error('__NEXT_DATA__ が見つからない');
+      const pp = JSON.parse(m[1]).props.pageProps;
+      if (!Array.isArray(pp.buyingPrices)) throw new Error('buyingPrices がない');
+      return pp;
+    } catch (e) {
+      if (attempt >= 4) throw new Error(`page ${page}: ${e.message}`);
+      console.warn(`page ${page} 失敗 (${e.message})、再試行 ${attempt}`);
+      await sleep(5000 * attempt);
+    }
+  }
+}
+
+function slim(x) {
+  return {
+    id: x.id,
+    n: x.name,
+    x: x.extra_difference || '',
+    r: x.rarity || '',
+    m: x.model_number || '',
+    e: x.element || '',
+    p: x.pack_code || '',
+    a: x.amount,
+    h: !!x.is_hot,
+    c: x.display_category || '',
+    u: x.updated_at,
+    i: x.onepiece_ocha_product_id ?? x.ocha_product?.id ?? null,
+  };
+}
+
+async function readJson(file, fallback) {
+  try {
+    return JSON.parse(await fs.readFile(path.join(DATA_DIR, file), 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+async function writeJson(file, obj) {
+  await fs.writeFile(path.join(DATA_DIR, file), JSON.stringify(obj));
+}
+
+async function main() {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  const now = new Date();
+  const t = Math.floor(now.getTime() / 1000);
+
+  const first = await fetchPage(1);
+  const lastPage = first.lastPage;
+  const all = [...first.buyingPrices];
+  for (let p = 2; p <= lastPage; p++) {
+    await sleep(WAIT_MS);
+    const pp = await fetchPage(p);
+    all.push(...pp.buyingPrices);
+  }
+  const cards = new Map();
+  for (const x of all) cards.set(x.id, slim(x)); // ページ送り中に順位が動いて重複しても1つに
+  console.log(`取得 ${all.length} 件 / ${lastPage} ページ → ${cards.size} 種類`);
+
+  const prev = await readJson('cards.json', null);
+  const prevMap = new Map((prev?.cards || []).map((c) => [c.id, c]));
+
+  // 取得に失敗して件数が大きく減ったときは「掲載終了」を大量に記録しないよう止める
+  if (prevMap.size > 200 && cards.size < prevMap.size * 0.8) {
+    throw new Error(`件数が急に減った (${prevMap.size} → ${cards.size})。今回は保存しない`);
+  }
+
+  const history = await readJson('history.json', {});
+  const changes = await readJson('changes.json', []);
+  const events = [];
+  const firstRun = prevMap.size === 0;
+
+  for (const c of cards.values()) {
+    const old = prevMap.get(c.id);
+    const h = (history[c.id] ||= []);
+    if (!old) {
+      if (!firstRun) events.push({ t, id: c.id, k: 'new', to: c.a });
+      h.push([t, c.a]);
+    } else if (old.a !== c.a) {
+      events.push({ t, id: c.id, k: c.a > old.a ? 'up' : 'down', from: old.a, to: c.a });
+      h.push([t, c.a]);
+    } else if (h.length === 0) {
+      h.push([t, c.a]);
+    }
+  }
+  const gone = [];
+  for (const old of prevMap.values()) {
+    if (!cards.has(old.id)) {
+      events.push({ t, id: old.id, k: 'gone', from: old.a });
+      gone.push(old);
+    }
+  }
+
+  // 掲載終了したカードも、変化ログから詳しく見られるように少しのあいだ残しておく
+  const retired = (prev?.retired || []).filter((c) => t - c.goneAt < KEEP_DAYS * 86400 && !cards.has(c.id));
+  for (const g of gone) retired.push({ ...g, goneAt: t });
+
+  const cutoff = t - KEEP_DAYS * 86400;
+  const keptChanges = [...changes.filter((e) => e.t >= cutoff), ...events];
+
+  const sorted = [...cards.values()].sort((a, b) => b.a - a.a);
+  await writeJson('cards.json', { fetchedAt: t, siteUpdatedAt: first.updatedAt, cards: sorted, retired });
+  await writeJson('history.json', history);
+  await writeJson('changes.json', keptChanges);
+  const meta = await readJson('meta.json', {});
+  await writeJson('meta.json', {
+    ...meta,
+    fetchedAt: t,
+    count: cards.size,
+    lastEvents: events.length,
+    lastChangeAt: events.length ? t : meta.lastChangeAt ?? null,
+  });
+  const by = events.reduce((o, e) => ((o[e.k] = (o[e.k] || 0) + 1), o), {});
+  console.log(`変化 ${events.length} 件`, by);
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

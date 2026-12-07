@@ -1,0 +1,74 @@
+name: 価格を更新して公開
+
+on:
+  schedule:
+    - cron: '7 * * * *' # 毎時7分（UTC。混雑する0分をさけている）
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: データ（data ブランチ）を取り出す
+        run: |
+          if git fetch --depth 1 origin data; then
+            git worktree add data FETCH_HEAD
+          else
+            mkdir -p data
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: 画像認識モデルのキャッシュ
+        uses: actions/cache@v4
+        with:
+          path: node_modules/@huggingface/transformers/.cache
+          key: hf-dinov2-small-q8-v1
+
+      - name: 買取価格を取得
+        # main への push（アプリの修正）のときは、データがあれば取りにいかずに公開しなおすだけ
+        if: github.event_name != 'push' || hashFiles('data/cards.json') == ''
+        run: node scripts/scrape.js
+
+      - name: 新しいカード画像の特徴を計算
+        run: node scripts/embed.js
+
+      - name: データを保存（data ブランチ。履歴がふくらまないよう毎回1コミットにする）
+        run: |
+          cd data
+          git init -q 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -q --orphan snapshot-$GITHUB_RUN_ID
+          git add -A
+          git commit -q -m "data $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" HEAD:refs/heads/data
+
+      - run: node scripts/build-site.js
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v4

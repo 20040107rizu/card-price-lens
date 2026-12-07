@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14161c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>買取価格ウォッチ</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <h1>買取価格ウォッチ</h1>
+  <div id="status" class="status">読みこみ中…</div>
+</header>
+
+<main>
+  <!-- 更新 -->
+  <section id="tab-updates" class="tab active">
+    <div class="filters">
+      <div class="chips" id="upd-range">
+        <button data-v="last" class="on">最新の更新</button>
+        <button data-v="24h">24時間</button>
+        <button data-v="7d">7日</button>
+        <button data-v="30d">30日</button>
+      </div>
+      <div class="chips" id="upd-kind">
+        <button data-v="all" class="on">すべて</button>
+        <button data-v="up">値上がり</button>
+        <button data-v="down">値下がり</button>
+        <button data-v="new">新着</button>
+        <button data-v="gone">掲載終了</button>
+      </div>
+      <div class="row">
+        <select id="upd-sort">
+          <option value="time">新しい順</option>
+          <option value="abs">変動額が大きい順</option>
+          <option value="pct">変動率が大きい順</option>
+          <option value="price">今の価格が高い順</option>
+        </select>
+        <label class="small"><input type="checkbox" id="upd-group" checked> 1枚にまとめる</label>
+      </div>
+    </div>
+    <div id="upd-summary" class="summary"></div>
+    <div id="upd-list" class="list"></div>
+  </section>
+
+  <!-- さがす -->
+  <section id="tab-search" class="tab">
+    <div class="filters">
+      <input id="q" type="search" placeholder="カード名・型番（例：ルフィ、OP13-118）" autocomplete="off">
+      <div class="row">
+        <select id="q-rarity"><option value="">レアリティ：すべて</option></select>
+        <select id="q-sort">
+          <option value="desc">価格が高い順</option>
+          <option value="asc">価格が安い順</option>
+          <option value="updated">更新が新しい順</option>
+        </select>
+      </div>
+    </div>
+    <div id="q-summary" class="summary"></div>
+    <div id="q-list" class="list"></div>
+    <button id="q-more" class="more" hidden>もっと見る</button>
+  </section>
+
+  <!-- スキャン -->
+  <section id="tab-scan" class="tab">
+    <div id="scan-start" class="scan-start">
+      <p>ショーケースを撮って、調べたいカードを指で囲むと、同じカードの買取価格を探します。</p>
+      <button id="cam-open" class="big">📷 カメラを起動</button>
+      <label class="big ghost">🖼 写真から選ぶ<input id="file" type="file" accept="image/*" hidden></label>
+      <p class="note">このアプリの撮影は動画から1コマを切り出すので、シャッター音は鳴りません。<br>写真はスマホの外には送られません。</p>
+      <div id="model-state" class="note"></div>
+    </div>
+
+    <div id="cam" class="cam" hidden>
+      <video id="video" playsinline muted autoplay></video>
+      <div class="cam-bar">
+        <button id="cam-close" class="round">✕</button>
+        <button id="shutter" class="shutter" aria-label="撮る"></button>
+        <div class="zoom-box"><input id="cam-zoom" type="range" hidden><span id="cam-zoom-v"></span></div>
+      </div>
+      <div id="flash" class="flash"></div>
+    </div>
+
+    <div id="edit" class="edit" hidden>
+      <div class="edit-bar">
+        <button id="retake">↺ 撮り直す</button>
+        <div class="seg" id="mode">
+          <button data-v="select" class="on">⬚ 囲む</button>
+          <button data-v="pan">✋ 動かす</button>
+        </div>
+        <div class="seg" id="zoom">
+          <button data-v="1" class="on">1×</button>
+          <button data-v="2">2×</button>
+          <button data-v="4">4×</button>
+        </div>
+      </div>
+      <div id="stage" class="stage">
+        <div id="stage-inner" class="stage-inner">
+          <canvas id="photo"></canvas>
+          <div id="boxes"></div>
+        </div>
+      </div>
+      <div id="scan-msg" class="note center">カードを1枚ずつ、指でなぞって四角く囲んでください</div>
+      <div id="results" class="list"></div>
+    </div>
+  </section>
+</main>
+
+<nav class="tabs">
+  <button data-tab="updates" class="on">📈<span>更新<b id="badge" hidden></b></span></button>
+  <button data-tab="search">🔍<span>さがす</span></button>
+  <button data-tab="scan">📷<span>スキャン</span></button>
+</nav>
+
+<div id="modal" class="modal" hidden>
+  <div class="sheet">
+    <button class="close" id="modal-close">✕</button>
+    <div id="modal-body"></div>
+  </div>
+</div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
