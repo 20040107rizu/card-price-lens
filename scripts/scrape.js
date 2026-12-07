@@ -37,7 +37,10 @@ async function fetchPage(page) {
   for (let attempt = 1; ; attempt++) {
     try {
       const res = await fetch(pageUrl(page), { headers: { 'User-Agent': UA, 'Accept-Language': 'ja' } });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const body = (await res.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 300);
+        throw new Error(`HTTP ${res.status} server=${res.headers.get('server')} body=${body}`);
+      }
       const html = await res.text();
       const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
       if (!m) throw new Error('__NEXT_DATA__ が見つからない');
