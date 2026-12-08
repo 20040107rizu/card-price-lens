@@ -3,6 +3,8 @@
 ショーケースのように、カードを段ごとに並べ、右のカードが左のカードの上に、
 下の段が上の段の上に重なるように置く（実物の写真と同じ重なり方）。
 正解の枠は「カード本来の大きさの枠」（隠れている部分も含む）。
+店のショーケースに似せた写真も混ぜる：棚の横線・アクリルの台・横の金網・空のケース、
+カードに貼った黄色い値札やバーコードのシール、ななめから撮ったゆがみ。
 
   python train/make_dataset.py <カード画像フォルダ> <出力フォルダ> <枚数>
 """
@@ -32,6 +34,38 @@ except OSError:
     FONT = ImageFont.load_default()
 
 
+def showcase_bg():
+    """店のショーケース：白〜灰色の棚、横の線（段）、アクリルの台、横の金網、空のケース"""
+    v = random.randint(150, 235)
+    im = Image.new('RGB', (IMG_W, IMG_H), (v, v + random.randint(-6, 6), v + random.randint(0, 12)))
+    d = ImageDraw.Draw(im)
+    gap = random.randint(6, 18)
+    for y in range(random.randint(0, gap), IMG_H, gap):  # 細い横線（すのこ状の壁）
+        c = v - random.randint(10, 35)
+        d.line([(0, y), (IMG_W, y)], fill=(c, c, c + 4), width=1)
+    for _ in range(random.randint(0, 6)):  # 段の棚板
+        y = random.randint(0, IMG_H)
+        c = random.randint(90, 200)
+        d.rectangle([0, y, IMG_W, y + random.randint(2, 6)], fill=(c, c, c))
+    if random.random() < 0.5:  # 横の金網・ふち
+        x0 = random.choice([random.randint(-40, 60), random.randint(IMG_W - 100, IMG_W)])
+        st = random.randint(8, 20)
+        for k in range(0, 160, st):
+            d.line([(x0 + k, 0), (x0 + k, IMG_H)], fill=(110, 110, 115), width=2)
+        for y in range(0, IMG_H, st):
+            d.line([(x0, y), (x0 + 160, y)], fill=(110, 110, 115), width=2)
+    for _ in range(random.randint(0, 6)):  # 空のアクリルケース（カードではない）
+        w = random.randint(30, 110)
+        h = int(w * RATIO * random.uniform(0.9, 1.1))
+        x, y = random.randint(0, IMG_W), random.randint(0, IMG_H)
+        c = v + random.randint(5, 20)
+        d.rectangle([x, y, x + w, y + h], outline=(c, c, c), width=2)
+    if random.random() < 0.3:  # 縦書きの案内の紙
+        x = random.randint(0, IMG_W - 40)
+        d.rectangle([x, random.randint(0, 200), x + random.randint(20, 40), random.randint(250, IMG_H)], fill=(245, 245, 245))
+    return im
+
+
 def background():
     kind = random.random()
     if kind < 0.45:  # 赤や色のついたマットに数字の印刷（実物の写真のような）
@@ -50,6 +84,27 @@ def background():
     return im
 
 
+def stickers(im):
+    """黄色い値札・バーコードのシール"""
+    w, h = im.size
+    d = ImageDraw.Draw(im)
+    if random.random() < 0.6:
+        tw, th = int(w * random.uniform(0.3, 0.55)), int(h * random.uniform(0.07, 0.13))
+        x, y = random.randint(0, max(0, w - tw)), random.randint(int(h * 0.1), max(int(h * 0.1) + 1, h - th))
+        d.rectangle([x, y, x + tw, y + th], fill=(random.randint(235, 255), random.randint(225, 245), random.randint(0, 60)))
+        for k in range(random.randint(3, 6)):
+            xx = x + 2 + k * max(2, tw // 7)
+            d.line([(xx, y + 2), (xx, y + th - 2)], fill=(30, 30, 30), width=1)
+    if random.random() < 0.2:
+        tw, th = int(w * random.uniform(0.5, 0.9)), int(h * random.uniform(0.15, 0.3))
+        x, y = random.randint(0, max(0, w - tw)), random.randint(0, max(0, h - th))
+        d.rectangle([x, y, x + tw, y + th], fill=(245, 245, 245))
+        for k in range(x + 3, x + tw - 3, 2):
+            if random.random() < 0.6:
+                d.line([(k, y + 3), (k, y + th // 2)], fill=(20, 20, 20), width=1)
+    return im
+
+
 def card_image(w, h):
     im = random.choice(cards).resize((w, h), Image.BILINEAR)
     im = ImageEnhance.Brightness(im).enhance(random.uniform(0.7, 1.25))
@@ -60,6 +115,8 @@ def card_image(w, h):
         sl = Image.new('RGB', (w + 2 * pad, h + 2 * pad), col)
         sl.paste(im, (pad, pad))
         im = sl.resize((w, h), Image.BILINEAR)
+    if SHOP:
+        im = stickers(im)
     return im
 
 
@@ -75,15 +132,46 @@ def glare(im):
     return Image.composite(white, im, ov)
 
 
+SHOP = False
+
+
+def perspective(im, boxes):
+    """ななめから撮ったようにゆがめる（枠は4つの角を移した外接枠）"""
+    dx, dy = IMG_W * random.uniform(0, 0.12), IMG_H * random.uniform(0, 0.12)
+    src = [(0, 0), (IMG_W, 0), (IMG_W, IMG_H), (0, IMG_H)]
+    dst = [(random.uniform(0, dx), random.uniform(0, dy)), (IMG_W - random.uniform(0, dx), random.uniform(0, dy)),
+           (IMG_W - random.uniform(0, dx), IMG_H - random.uniform(0, dy)), (random.uniform(0, dx), IMG_H - random.uniform(0, dy))]
+    def coeffs(a, b):  # b の点 → a の点（PIL は出力→入力の向き）
+        m = []
+        for (x, y), (u, v) in zip(a, b):
+            m.append([u, v, 1, 0, 0, 0, -x * u, -x * v])
+            m.append([0, 0, 0, u, v, 1, -y * u, -y * v])
+        return np.linalg.solve(np.array(m, float), np.array(a, float).reshape(8))
+    c = coeffs(src, dst)
+    fill = im.getpixel((IMG_W // 2, 2))
+    out = im.transform((IMG_W, IMG_H), Image.PERSPECTIVE, tuple(c), Image.BILINEAR, fillcolor=fill)
+    f = coeffs(dst, src)  # 入力 → 出力
+    def fwd(x, y):
+        z = f[6] * x + f[7] * y + 1
+        return ((f[0] * x + f[1] * y + f[2]) / z, (f[3] * x + f[4] * y + f[5]) / z)
+    nb = []
+    for x1, y1, x2, y2 in boxes:
+        pts = [fwd(x1, y1), fwd(x2, y1), fwd(x2, y2), fwd(x1, y2)]
+        nb.append((min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)))
+    return out, nb
+
+
 def make_one():
-    im = background()
+    global SHOP
+    SHOP = random.random() < float(os.environ.get('SHOP_RATIO', 0))
+    im = showcase_bg() if SHOP else background()
     boxes = []
     cw = int(random.uniform(38, 120))
     ch = int(cw * RATIO)
     layout = random.random()
-    overlap_x = layout < 0.75  # 横に重ねる
+    overlap_x = layout < (0.35 if SHOP else 0.75)  # 横に重ねる
     y = random.randint(-ch // 3, 30)
-    row_step = ch * (random.uniform(0.5, 0.95) if layout < 0.8 else random.uniform(1.02, 1.3))
+    row_step = ch * (random.uniform(0.5, 0.95) if layout < (0.4 if SHOP else 0.8) else random.uniform(1.02, 1.3))
     tilt = random.uniform(-0.06, 0.06)  # 段ごとに少し傾く
     while y < IMG_H - ch * 0.25:
         x = random.randint(-cw // 2, 40)
@@ -99,10 +187,12 @@ def make_one():
             bw, bh = c.size
             boxes.append((x, yy, x + bw, yy + bh))
             step = cw * (random.uniform(0.22, 1.0) if overlap_x else random.uniform(1.02, 1.25))
-            if random.random() < 0.08:
-                step += cw * random.uniform(0.3, 1.0)  # ところどころすき間
+            if random.random() < (0.15 if SHOP else 0.08):
+                step += cw * random.uniform(0.3, 1.0) * (3 if SHOP and random.random() < 0.3 else 1)  # ところどころすき間（空いた場所）
             x += int(step)
         y += int(row_step)
+    if SHOP and random.random() < 0.6:
+        im, boxes = perspective(im, boxes)
     im = glare(im)
     if random.random() < 0.5:
         im = im.filter(ImageFilter.GaussianBlur(random.uniform(0.3, 1.0)))
