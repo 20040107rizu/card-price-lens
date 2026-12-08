@@ -1,9 +1,9 @@
 // スキャン：カメラ（無音）で撮る → 写っているカードを自動で全部見つけて判定 → 一覧と合計を出す
 // 画像認識はすべてスマホのブラウザの中で動く（写真はどこにも送らない）。
-import { createExtractor, imageUrl, SIZE, FEATURE_VERSION, selftestRgb, viewsFor } from './lib/feature.js';
+import { createExtractor, cellMean, imageUrl, SIZE, FEATURE_VERSION, PCA_PATH, selftestRgb, viewsFor } from './lib/feature.js';
 import { readingOrder } from './lib/detect.js';
-import { groupMatches } from './lib/match.js';
-import { DET_SIZE, decodeYolo, visibleRegions, analyzeCards, matchViews } from './lib/pipeline.js';
+import { groupMatches, makeIndex, topMatches } from './lib/match.js';
+import { DET_SIZE, decodeYolo, visibleRegions, analyzeCards } from './lib/pipeline.js';
 import { itemHtml, yen, esc } from './app.js';
 
 const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5';
@@ -49,7 +49,7 @@ function loadIndex() {
       fetch(`data/emb.bin?v=${S.fetchedAt}`).then((r) => r.arrayBuffer()),
     ]);
     if (meta.version !== FEATURE_VERSION) throw new Error('見本データの形式が古いです。ページを再読みこみしてください');
-    return { ...meta, views: meta.views || 1, vec: new Int8Array(bin) };
+    return makeIndex(meta, bin);
   })().catch((e) => {
     P.index = null;
     throw e;
@@ -70,14 +70,17 @@ function loadModel() {
         showPrep();
       }
     };
-    const idx = await loadIndex();
+    const [idx, pca] = await Promise.all([
+      loadIndex(),
+      fetch(`${PCA_PATH}?v=${FEATURE_VERSION}`).then((r) => r.arrayBuffer()).then((b) => new Float32Array(b)),
+    ]);
     // GPU が使えれば速い。ただし端末によって結果がおかしくなることがあるので、決まった模様で答え合わせする
     // 先に GPU があるか確かめる（ないのに試すと、そのあと CPU でも動かなくなることがある）
     const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
     if (adapter) {
       try {
-        const ex = await createExtractor(T, { device: 'webgpu', progress_callback });
-        if (idx.selftest && cosine(await ex(selftestRgb()), idx.selftest) > 0.98) {
+        const ex = await createExtractor(T, { device: 'webgpu', progress_callback }, pca);
+        if (idx.selftest && cosine(cellMean((await ex(selftestRgb())).cells), idx.selftest) > 0.98) {
           progress.model = 1;
           showPrep();
           return { extract: ex, device: 'GPU' };
@@ -87,7 +90,7 @@ function loadModel() {
         console.warn('WebGPU が使えない', e);
       }
     }
-    const ex = await createExtractor(T, { progress_callback });
+    const ex = await createExtractor(T, { progress_callback }, pca);
     progress.model = 1;
     showPrep();
     return { extract: ex, device: 'CPU' };
@@ -97,9 +100,9 @@ function loadModel() {
     throw e;
   }));
 }
-function cosine(v, q8) {
+function cosine(v, w) {
   let s = 0, n = 0;
-  for (let i = 0; i < v.length; i++) ((s += v[i] * q8[i]), (n += q8[i] * q8[i]));
+  for (let i = 0; i < v.length; i++) ((s += v[i] * w[i]), (n += w[i] * w[i]));
   return s / Math.sqrt(n);
 }
 
@@ -475,13 +478,12 @@ async function addManual(r) {
     const [{ extract }, idx] = await Promise.all([loadModel(), loadIndex()]);
     // 縦横比から、カード全体を囲んだのか一部（上だけなど）を囲んだのかを見て、見本の版を選ぶ
     const fy = Math.min(1, r.h / r.w / (88 / 63));
-    const views = fy > 0.85 ? [0, 1] : viewsFor(1, fy);
+    const views = viewsFor(1, fy > 0.85 ? 1 : fy);
     // 囲み方のずれに強くするため、少し内側を切ったものでも調べる
     const dx = r.w * 0.04, dy = r.h * 0.04;
     const q1 = await extract(cropRgb(r.x, r.y, r.x + r.w, r.y + r.h));
     const q2 = await extract(cropRgb(r.x + dx, r.y + dy, r.x + r.w - dx, r.y + r.h - dy));
-    const m1 = matchViews(idx, q1, views), m2 = matchViews(idx, q2, views);
-    const m = (m1[0].sim >= m2[0].sim ? m1 : m2);
+    const m = topMatches(idx, [q1.code, q2.code], views);
     Object.assign(b, { pending: false, sim: m[0].sim, groups: groupMatches(m, S.byImg, idx) });
   } catch (e) {
     Object.assign(b, { pending: false, groups: [] });

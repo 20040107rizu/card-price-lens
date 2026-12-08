@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import sharp from 'sharp';
 import * as ort from 'onnxruntime-node';
 import * as T from '@huggingface/transformers';
-import { createExtractor, SIZE } from '../app/lib/feature.js';
+import { createExtractor, SIZE, PCA_PATH } from '../app/lib/feature.js';
+import { makeIndex } from '../app/lib/match.js';
 import { DET_SIZE, decodeYolo, visibleRegions, analyzeCards } from '../app/lib/pipeline.js';
 
 const [photo, modelPath, outPath] = process.argv.slice(2);
@@ -26,8 +27,9 @@ console.log(`検出 ${boxes.length} 枚（${Date.now() - t}ms）`);
 const regions = visibleRegions(boxes, W, H);
 const m = JSON.parse(await fs.readFile('data/emb.json', 'utf8'));
 const b = await fs.readFile('data/emb.bin');
-const idx = { ...m, vec: new Int8Array(b.buffer, b.byteOffset, b.length) };
-const ex = await createExtractor(T);
+const idx = makeIndex(m, b);
+const pb = await fs.readFile(`app/${PCA_PATH}`);
+const ex = await createExtractor(T, {}, new Float32Array(pb.buffer.slice(pb.byteOffset, pb.byteOffset + pb.length)));
 const full = sharp(photo);
 const env = {
   crop: () => null,

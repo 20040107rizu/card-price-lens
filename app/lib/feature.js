@@ -3,29 +3,44 @@
 export const MODEL_ID = 'Xenova/dinov2-small';
 export const MODEL_DTYPE = 'fp32';
 export const SIZE = 224;
-export const FEATURE_VERSION = 'dinov2s-fp32-mean-v4';
+export const FEATURE_VERSION = 'dinov2s-g4b128-v5';
 // 見本側は「店で小さく写ったカード」に近づけるため、縮めて少しぼかした版の特徴を持つ
-// （きれいな画像のままより当たりやすい）。1枚につき INDEX_VIEWS の数だけベクトルを持つ。
+// （きれいな画像のままより当たりやすい）。1枚につき INDEX_VIEWS の数だけ持つ。
 // fx, fy：カードの左上から横 fx・縦 fy だけを使った版（ショーケースで重なって左上しか見えないカード用）。
+// 実際の写真では、下の段のカードで縦の半分〜3/4、右のカードで横の4割〜2/3 が隠れることが多い。
 // width：カード全体の幅をこの px にしたときの大きさに縮める。
 export const INDEX_VIEWS = [
   { fx: 1, fy: 1, width: 150, blur: 0.7, quality: 60 },
+  { fx: 1, fy: 0.72, width: 150, blur: 0.7, quality: 60 },
+  { fx: 1, fy: 0.52, width: 150, blur: 0.7, quality: 60 },
+  { fx: 0.66, fy: 0.72, width: 150, blur: 0.7, quality: 60 },
+  { fx: 0.66, fy: 0.52, width: 150, blur: 0.7, quality: 60 },
+  { fx: 0.4, fy: 0.72, width: 150, blur: 0.7, quality: 60 },
+  { fx: 0.4, fy: 0.52, width: 150, blur: 0.7, quality: 60 },
+  { fx: 0.66, fy: 1, width: 150, blur: 0.7, quality: 60 },
+  { fx: 0.4, fy: 1, width: 150, blur: 0.7, quality: 60 },
   { fx: 1, fy: 1, width: 100, blur: 0.9, quality: 55 },
-  { fx: 1, fy: 0.65, width: 150, blur: 0.7, quality: 60 },
-  { fx: 0.62, fy: 1, width: 150, blur: 0.7, quality: 60 },
-  { fx: 0.62, fy: 0.65, width: 150, blur: 0.7, quality: 60 },
-  { fx: 0.33, fy: 1, width: 150, blur: 0.7, quality: 60 },
-  { fx: 0.33, fy: 0.65, width: 150, blur: 0.7, quality: 60 },
 ];
+const SMALL_FULL = 9; // カード全体をもっと小さく写した版（全体が見えているときだけ一緒に使う）
+
+// 特徴の形：絵を 4×4 のマスに分け、マスごとの特徴（384次元）を 128 ビットの符号にしたもの。
+// 絵の「どこに何があるか」が残るので、全体の平均より見分けやすい（実物の写真で 24/33 → 29/33）。
+export const GRID = 4, CELLS = GRID * GRID, DIM = 384, BITS = 128;
+export const CODE_BYTES = (CELLS * BITS) / 8; // 1つの版あたり 256 バイト
+export const PCA_PATH = 'models/pca-v5.bin'; // 平均 DIM 個 + 向き BITS×DIM 個（float32）
 
 // 見えている範囲（カード全体に対する割合）に近い見本の版を選ぶ
 export function viewsFor(fx, fy) {
   fx = Math.min(1, fx);
   fy = Math.min(1, fy);
-  let best = 1e9;
-  const dist = INDEX_VIEWS.map((v) => Math.abs(Math.log(v.fx / fx)) + Math.abs(Math.log(v.fy / fy)));
-  for (const d of dist) best = Math.min(best, d);
-  return dist.map((d, i) => (d - best < 1e-6 ? i : -1)).filter((i) => i >= 0);
+  const order = INDEX_VIEWS.map((v, i) => [Math.abs(Math.log(v.fx / fx)) + Math.abs(Math.log(v.fy / fy)), i])
+    .filter(([, i]) => i !== SMALL_FULL)
+    .sort((a, b) => a[0] - b[0])
+    .map(([, i]) => i);
+  // 見えている範囲の見積もりは少しずれるので、近い2つの版で調べて良いほうを使う
+  const out = order.slice(0, 2);
+  if (out.includes(0)) out.push(SMALL_FULL);
+  return out;
 }
 
 const MEAN = [0.485, 0.456, 0.406];
@@ -43,11 +58,46 @@ function l2(v) {
   return v;
 }
 
-// T = transformers.js モジュール（Node なら import、ブラウザなら CDN から）
-export async function createExtractor(T, opts = {}) {
-  const model = await T.AutoModel.from_pretrained(MODEL_ID, { dtype: MODEL_DTYPE, ...opts });
+// pca = Float32Array（PCA_PATH の中身）
+export function encoder(pca) {
+  const mu = pca.subarray(0, DIM), W = pca.subarray(DIM, DIM + BITS * DIM);
+  // cells（マスごとに単位ベクトル）→ 符号（マスごとに BITS ビット）
+  return function encode(cells) {
+    const code = new Uint8Array(CODE_BYTES);
+    for (let c = 0; c < CELLS; c++) {
+      const off = c * DIM;
+      for (let b = 0; b < BITS; b++) {
+        let s = 0;
+        const w = b * DIM;
+        for (let j = 0; j < DIM; j++) s += (cells[off + j] - mu[j]) * W[w + j];
+        if (s > 0) code[(c * BITS + b) >> 3] |= 1 << (b & 7);
+      }
+    }
+    return code;
+  };
+}
 
-  // RGB の Uint8 配列 (SIZE×SIZE×3) を受け取って特徴を返す。
+// マスの特徴の平均（GPU の答え合わせに使う）
+export function cellMean(cells) {
+  const m = new Float32Array(DIM);
+  for (let c = 0; c < CELLS; c++) for (let j = 0; j < DIM; j++) m[j] += cells[c * DIM + j];
+  return l2(m);
+}
+
+// 2つの cells の似ている度（マスごとのコサインの平均）
+export function cellSim(a, b) {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+  return s / CELLS;
+}
+
+// T = transformers.js モジュール（Node なら import、ブラウザなら CDN から）
+// extract(rgb) → { cells, code }。cells はマスごとに単位ベクトル（CELLS×DIM）、code は見本と同じ形の符号
+export async function createExtractor(T, opts = {}, pca) {
+  const model = await T.AutoModel.from_pretrained(MODEL_ID, { dtype: MODEL_DTYPE, ...opts });
+  const encode = pca ? encoder(pca) : null;
+
+  // RGB の Uint8 配列 (SIZE×SIZE×3) を受け取る。
   // カードは縦長だが、切り落とさずに正方形へそのまま縮める（両方で同じにすることが大事）。
   return async function extract(rgb) {
     const n = SIZE * SIZE;
@@ -60,19 +110,16 @@ export async function createExtractor(T, opts = {}) {
     const h = out.last_hidden_state; // [1, 1+patches, dim]
     const [, tokens, dim] = h.dims;
     const d = h.data;
-    // パッチ（絵の小さな区画）ごとの特徴の平均。テストでいちばん当たりやすかった
-    const mean = new Float32Array(dim);
-    for (let t = 1; t < tokens; t++) for (let j = 0; j < dim; j++) mean[j] += d[t * dim + j];
-    return l2(mean);
+    const side = Math.round(Math.sqrt(tokens - 1)); // 16
+    const cells = new Float32Array(CELLS * DIM);
+    for (let t = 1; t < tokens; t++) {
+      const py = Math.floor((t - 1) / side), px2 = (t - 1) % side;
+      const c = Math.floor((py * GRID) / side) * GRID + Math.floor((px2 * GRID) / side);
+      for (let j = 0; j < dim; j++) cells[c * DIM + j] += d[t * dim + j];
+    }
+    for (let c = 0; c < CELLS; c++) l2(cells.subarray(c * DIM, (c + 1) * DIM));
+    return { cells, code: encode ? encode(cells) : null };
   };
-}
-
-// 保存用に -127..127 の整数へ（384次元の単位ベクトルなので、各値はだいたい ±0.25 以内）
-export const QSCALE = 127 * 4;
-export function quantize(v) {
-  const q = new Int8Array(v.length);
-  for (let i = 0; i < v.length; i++) q[i] = Math.max(-127, Math.min(127, Math.round(v[i] * QSCALE)));
-  return q;
 }
 
 // GPU（WebGPU）で計算した結果が正しいかを確かめるための、決まった模様の画像。

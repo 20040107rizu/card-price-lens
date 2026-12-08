@@ -3,7 +3,8 @@
 //   2. 右隣・下の段のカードに隠されている部分を引いて「見えている範囲」を出す
 //   3. 見えている範囲を切り出し、見本の「同じ割合だけ見える版」と照らし合わせる
 //   4. 細い帯しか見えないカードが右隣と同じ模様なら「同じカードが重なっている」とみなす
-import { viewsFor, QSCALE } from './feature.js';
+import { viewsFor, cellSim } from './feature.js';
+import { topMatches } from './match.js';
 
 export const DET_SIZE = 640;
 
@@ -25,8 +26,15 @@ export function decodeYolo(data, n, lb, { conf = 0.3, iou = 0.7 } = {}) {
   }
   boxes.sort((a, b) => b.score - a.score);
   const kept = [];
-  for (const b of boxes) if (!kept.some((k) => boxIou(k, b) > iou)) kept.push(b);
+  for (const b of boxes) if (!kept.some((k) => boxIou(k, b) > iou || sameCorner(k, b))) kept.push(b);
   return kept;
+}
+
+// 左上の角がほぼ同じ枠は同じカード（隠れた部分の大きさの見積もりだけが違う、二重の検出）。
+// 重ねて置いたカードは、ずれが小さくてもカードの幅の 15% 以上あるので区別できる
+function sameCorner(a, b) {
+  const w = Math.min(a.x2 - a.x1, b.x2 - b.x1), h = Math.min(a.y2 - a.y1, b.y2 - b.y1);
+  return Math.abs(a.x1 - b.x1) < 0.08 * w && Math.abs(a.y1 - b.y1) < 0.08 * h;
 }
 
 export function boxIou(a, b) {
@@ -46,47 +54,23 @@ export function visibleRegions(boxes, imgW, imgH) {
       const ovY = Math.min(b.y2, o.y2) - Math.max(b.y1, o.y1);
       const ovX = Math.min(b.x2, o.x2) - Math.max(b.x1, o.x1);
       // 同じ段で右にずれて重なっているカード
-      if (Math.abs(o.y1 - b.y1) < 0.35 * h && o.x1 > b.x1 + 0.08 * w && o.x1 < right && ovY > 0.5 * h) {
+      // （ふちが少し重なっているだけ＝幅の 15% 未満なら、隠れていないとみなす）
+      if (Math.abs(o.y1 - b.y1) < 0.35 * h && o.x1 > b.x1 + 0.08 * w && o.x1 < Math.min(right, b.x2 - 0.15 * w) && ovY > 0.5 * h) {
         right = o.x1;
         coverRight = o;
       }
       // 下の段で上にかぶさっているカード（横に3割以上重なるもの）
-      if (o.y1 > b.y1 + 0.2 * h && o.y1 < bottom && ovX > 0.3 * w) bottom = o.y1;
+      if (o.y1 > b.y1 + 0.2 * h && o.y1 < Math.min(bottom, b.y2 - 0.1 * h) && ovX > 0.3 * w) bottom = o.y1;
     }
     const x1 = Math.max(0, b.x1), y1 = Math.max(0, b.y1);
     return { ...b, vis: { x1, y1, x2: right, y2: bottom }, fx: (right - b.x1) / w, fy: (bottom - b.y1) / h, coverRight };
   });
 }
 
-// 見本との照らし合わせ（使う版をしぼる）
-export function matchViews(idx, q, viewIdx, k = 16) {
-  const { dim, views, ids, vec } = idx;
-  const top = [];
-  for (let n = 0; n < ids.length; n++) {
-    let best = -1e9;
-    for (const v of viewIdx) {
-      const off = (n * views + v) * dim;
-      let s = 0;
-      for (let j = 0; j < dim; j++) s += vec[off + j] * q[j];
-      if (s > best) best = s;
-    }
-    if (top.length < k || best > top[top.length - 1].s) {
-      top.push({ n, s: best });
-      top.sort((a, b) => b.s - a.s);
-      if (top.length > k) top.pop();
-    }
-  }
-  return top.map(({ n, s }) => ({ n, img: ids[n], sim: s / QSCALE }));
-}
-
-const cos = (a, b) => {
-  let s = 0;
-  for (let i = 0; i < a.length; i++) s += a[i] * b[i];
-  return s;
-};
-
-// env: { crop(x1, y1, x2, y2) → RGB(SIZE×SIZE), extract(rgb) → 特徴 }
+// env: { crop(x1, y1, x2, y2) → RGB(SIZE×SIZE), extract(rgb) → { cells, code } }
 // 返り値: 各カード { ...枠, matches, sim, sameAs（同じカードとみなした右隣の番号） }
+export const STRIP_SAME = 0.8; // 細い帯と右隣の同じ部分がこれ以上似ていれば同じカード
+
 export async function analyzeCards(regions, idx, env, onProgress) {
   const out = regions.map((r) => ({ ...r }));
   // 見えている部分が大きいものから判定（帯の判定で右隣の結果を使うため）
@@ -101,11 +85,11 @@ export async function analyzeCards(regions, idx, env, onProgress) {
     if (r.fx < 0.45 && r.coverRight) {
       const o = r.coverRight;
       const qn = await env.extract(env.crop(o.x1, o.y1, o.x1 + (x2 - x1), o.y1 + (y2 - y1)));
-      r.stripSim = cos(r.q, qn);
-      if (r.stripSim > 0.85) r.sameAs = out.findIndex((x) => x.x1 === o.x1 && x.y1 === o.y1);
+      r.stripSim = cellSim(r.q.cells, qn.cells);
+      if (r.stripSim > STRIP_SAME) r.sameAs = out.findIndex((x) => x.x1 === o.x1 && x.y1 === o.y1);
     }
     r.views = viewsFor(r.fx, r.fy);
-    r.matches = matchViews(idx, r.q, r.views);
+    r.matches = topMatches(idx, r.q.code, r.views);
     r.sim = r.matches[0].sim;
     onProgress?.(++done, out.length);
   }

@@ -1,11 +1,12 @@
 // まだ特徴を計算していないカード画像だけダウンロードして特徴を計算する。
-//   data/emb.bin   … Int8 の特徴ベクトルを並べたもの（1枚につき views 個、カードの順に）
-//   data/emb.json  … { version, dim, views, ids: [ocha_product_id, ...] }（emb.bin と同じ順）
+//   data/emb.bin   … 符号（1つの版あたり CODE_BYTES バイト）を並べたもの（1枚につき views 個、カードの順に）
+//   data/emb.json  … { version, bytes, views, ids: [ocha_product_id, ...], selftest }（emb.bin と同じ順）
+// 符号にするための向き（app/models/pca-v5.bin）は固定。作り直すと全部計算し直しになる
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import * as T from '@huggingface/transformers';
-import { createExtractor, quantize, imageUrl, SIZE, FEATURE_VERSION, INDEX_VIEWS, selftestRgb } from '../app/lib/feature.js';
+import { createExtractor, cellMean, imageUrl, SIZE, FEATURE_VERSION, INDEX_VIEWS, CODE_BYTES, PCA_PATH, selftestRgb } from '../app/lib/feature.js';
 
 const DATA_DIR = process.env.DATA_DIR || 'data';
 const UA = 'Mozilla/5.0 (compatible; card-price-lens/1.0)';
@@ -45,14 +46,14 @@ async function download(url) {
 async function main() {
   const { cards } = JSON.parse(await fs.readFile(path.join(DATA_DIR, 'cards.json'), 'utf8'));
   const views = INDEX_VIEWS.length;
-  let meta = { version: FEATURE_VERSION, dim: 0, views, ids: [] };
+  let meta = { version: FEATURE_VERSION, bytes: CODE_BYTES, views, ids: [] };
   let vecs = [];
   try {
     const m = JSON.parse(await fs.readFile(path.join(DATA_DIR, 'emb.json'), 'utf8'));
     if (m.version === FEATURE_VERSION && m.views === views) {
       const buf = await fs.readFile(path.join(DATA_DIR, 'emb.bin'));
-      const bin = new Int8Array(buf.buffer, buf.byteOffset, buf.length);
-      const per = m.dim * views;
+      const bin = new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
+      const per = CODE_BYTES * views;
       meta = m;
       vecs = m.ids.map((_, k) => bin.slice(k * per, (k + 1) * per));
     } else console.log('特徴の作り方が変わったので全部計算し直す');
@@ -63,9 +64,11 @@ async function main() {
   console.log(`特徴あり ${have.size} / 新しく計算 ${todo.length}`);
   if (!todo.length && meta.selftest) return;
 
-  const extract = await createExtractor(T);
-  const selftest = Array.from(quantize(await extract(selftestRgb())));
-  let done = 0, failed = 0, clipped = 0;
+  const pb = await fs.readFile(new URL(`../app/${PCA_PATH}`, import.meta.url));
+  const pca = new Float32Array(pb.buffer.slice(pb.byteOffset, pb.byteOffset + pb.length));
+  const extract = await createExtractor(T, {}, pca);
+  const selftest = Array.from(cellMean((await extract(selftestRgb())).cells), (x) => +x.toFixed(5));
+  let done = 0, failed = 0;
   const queue = [...todo];
   async function worker() {
     while (queue.length) {
@@ -73,14 +76,10 @@ async function main() {
       try {
         const img = await download(imageUrl(id));
         const parts = [];
-        for (const view of INDEX_VIEWS) parts.push(quantize(await extract(await loadRgb(await degrade(img, view)))));
-        const dim = parts[0].length;
-        const q = new Int8Array(dim * views);
-        parts.forEach((p, k) => q.set(p, k * dim));
-        for (const x of q) if (x === 127 || x === -127) clipped++;
+        const q = new Uint8Array(CODE_BYTES * views);
+        for (const [k, view] of INDEX_VIEWS.entries()) q.set((await extract(await loadRgb(await degrade(img, view)))).code, k * CODE_BYTES);
         meta.ids.push(id);
         vecs.push(q);
-        meta.dim = dim;
       } catch (e) {
         failed++;
         console.warn(`画像 ${id} 失敗: ${e.message}`);
@@ -93,15 +92,15 @@ async function main() {
   // 今のカード一覧にない画像の特徴は捨てる（ファイルを大きくしない）
   const live = new Set(cards.map((c) => c.i));
   const keep = meta.ids.map((id, k) => [id, vecs[k]]).filter(([id]) => live.has(id));
-  const per = meta.dim * views;
-  const out = new Int8Array(keep.length * per);
+  const per = CODE_BYTES * views;
+  const out = new Uint8Array(keep.length * per);
   keep.forEach(([, v], k) => out.set(v, k * per));
   await fs.writeFile(path.join(DATA_DIR, 'emb.bin'), out);
   await fs.writeFile(
     path.join(DATA_DIR, 'emb.json'),
-    JSON.stringify({ version: FEATURE_VERSION, dim: meta.dim, views, ids: keep.map(([id]) => id), selftest }),
+    JSON.stringify({ version: FEATURE_VERSION, bytes: CODE_BYTES, views, ids: keep.map(([id]) => id), selftest }),
   );
-  console.log(`保存 ${keep.length} 件（失敗 ${failed}、はみ出し値 ${clipped}）`);
+  console.log(`保存 ${keep.length} 件（失敗 ${failed}）`);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
