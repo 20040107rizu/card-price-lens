@@ -2,7 +2,7 @@
 // 画像認識はすべてスマホのブラウザの中で動く（写真はどこにも送らない）。
 import { createExtractor, cellMean, imageUrl, SIZE, FEATURE_VERSION, PCA_PATH, selftestRgb, viewsFor } from './lib/feature.js';
 import { groupMatches, makeIndex, topMatches } from './lib/match.js';
-import { DET_SIZE, decodeYolo, visibleRegions, analyzeCards, readingOrder } from './lib/pipeline.js';
+import { DET_SIZE, decodeYolo, detectCards, visibleRegions, analyzeCards, readingOrder } from './lib/pipeline.js';
 import { itemHtml, yen, esc } from './app.js';
 
 const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5';
@@ -370,8 +370,9 @@ function cropRgb(x1, y1, x2, y2) {
 }
 
 // 写真 → 640×640（余白つき）にして検出AIにかける
-async function detectBoxes({ ort, session }) {
-  const W = E.src.width, H = E.src.height;
+// 写真の (sx, sy, sw, sh) の範囲を検出AIにかける
+async function detectTile({ ort, session }, sx, sy, sw, sh) {
+  const W = sw, H = sh;
   const scale = Math.min(DET_SIZE / W, DET_SIZE / H);
   const nw = Math.round(W * scale), nh = Math.round(H * scale);
   const padX = Math.floor((DET_SIZE - nw) / 2), padY = Math.floor((DET_SIZE - nh) / 2);
@@ -381,7 +382,7 @@ async function detectBoxes({ ort, session }) {
   g.fillStyle = '#727272';
   g.fillRect(0, 0, DET_SIZE, DET_SIZE);
   g.imageSmoothingQuality = 'high';
-  g.drawImage(E.src, padX, padY, nw, nh);
+  g.drawImage(E.src, sx, sy, sw, sh, padX, padY, nw, nh);
   const d = g.getImageData(0, 0, DET_SIZE, DET_SIZE).data;
   const n = DET_SIZE * DET_SIZE;
   const x = new Float32Array(3 * n);
@@ -392,8 +393,9 @@ async function detectBoxes({ ort, session }) {
   }
   const res = await session.run({ [session.inputNames[0]]: new ort.Tensor('float32', x, [1, 3, DET_SIZE, DET_SIZE]) });
   const o = res[session.outputNames[0]];
-  return decodeYolo(o.data, o.dims[2], { scale, padX, padY });
+  return decodeYolo(o.data, o.dims[2], { scale, padX, padY }).map((b) => ({ ...b, x1: b.x1 + sx, x2: b.x2 + sx, y1: b.y1 + sy, y2: b.y2 + sy }));
 }
+const detectBoxes = (det) => detectCards((...r) => detectTile(det, ...r), E.src.width, E.src.height);
 
 const toQuad = (v) => [[v.x1, v.y1], [v.x2, v.y1], [v.x2, v.y2], [v.x1, v.y2]];
 const toBox = (v) => ({ x: v.x1, y: v.y1, w: v.x2 - v.x1, h: v.y2 - v.y1 });

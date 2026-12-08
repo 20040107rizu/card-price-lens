@@ -114,3 +114,43 @@ export function readingOrder(dets) {
   }
   return rows.flatMap((r) => r.items.sort((a, b) => a.box.x - b.box.x));
 }
+
+// 写真全体でカードを探し、カードが小さく写っている（遠くから撮った）ときは
+// 写真を重なりつきのマスに分けて拡大し、もう一度探して合わせる。
+// runTile(sx, sy, sw, sh) → その範囲を検出AIにかけた枠（写真の座標、score つき）
+export async function detectCards(runTile, W, H, { minDet = 45 } = {}) {
+  let boxes = await runTile(0, 0, W, H);
+  const fullScale = DET_SIZE / Math.max(W, H);
+  const ws = boxes.map((b) => (b.x2 - b.x1) * fullScale).sort((a, b) => a - b);
+  const med = ws.length ? ws[ws.length >> 1] : 0;
+  if (ws.length >= 6 && med < minDet) {
+    const n = Math.min(3, Math.ceil(minDet / Math.max(med, 1)));
+    const tw = W / (n - (n - 1) * 0.15), th = H / (n - (n - 1) * 0.15);
+    const edge = 3;
+    for (let iy = 0; iy < n; iy++)
+      for (let ix = 0; ix < n; ix++) {
+        const sx = Math.round(ix * (W - tw) / (n - 1)), sy = Math.round(iy * (H - th) / (n - 1));
+        const sw = Math.round(tw), sh = Math.round(th);
+        for (const b of await runTile(sx, sy, sw, sh)) {
+          // マスの切れ目で切れたカード（となりのマスに全部入っている）は使わない
+          if ((b.x1 < sx + edge && sx > 0) || (b.y1 < sy + edge && sy > 0) || (b.x2 > sx + sw - edge && sx + sw < W) || (b.y2 > sy + sh - edge && sy + sh < H)) continue;
+          b.score += 0.05; // 拡大して見たほうを少し優先
+          boxes.push(b);
+        }
+      }
+    boxes.sort((a, b) => b.score - a.score);
+    const kept = [];
+    for (const b of boxes) if (!kept.some((k) => boxIou(k, b) > 0.5 || sameCorner(k, b))) kept.push(b);
+    boxes = kept;
+  }
+  // まわりのカードよりずっと大きい枠（何枚分もまとめたもの）は外す
+  const areas = boxes.map((b) => (b.x2 - b.x1) * (b.y2 - b.y1)).sort((a, b) => a - b);
+  const ma = areas[areas.length >> 1] || 0;
+  if (boxes.length >= 6) boxes = boxes.filter((b) => (b.x2 - b.x1) * (b.y2 - b.y1) < ma * 4.5);
+  // カードの形（縦が横の約1.4倍）から大きく外れた枠も外す（写真のふちで切れたものはそのまま）
+  return boxes.filter((b) => {
+    const r = (b.y2 - b.y1) / Math.max(1, b.x2 - b.x1);
+    const cut = b.x1 <= 2 || b.y1 <= 2 || b.x2 >= W - 2 || b.y2 >= H - 2;
+    return cut || (r > 0.9 && r < 2.3);
+  });
+}

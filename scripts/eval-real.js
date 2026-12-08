@@ -6,22 +6,27 @@ import * as ort from 'onnxruntime-node';
 import * as T from '@huggingface/transformers';
 import { createExtractor, SIZE, PCA_PATH } from '../app/lib/feature.js';
 import { makeIndex } from '../app/lib/match.js';
-import { DET_SIZE, decodeYolo, visibleRegions, analyzeCards } from '../app/lib/pipeline.js';
+import { DET_SIZE, decodeYolo, detectCards, visibleRegions, analyzeCards } from '../app/lib/pipeline.js';
 
 const [photo, modelPath, outPath] = process.argv.slice(2);
 const meta = await sharp(photo).metadata();
 const W = meta.width, H = meta.height;
-const scale = Math.min(DET_SIZE / W, DET_SIZE / H);
-const nw = Math.round(W * scale), nh = Math.round(H * scale);
-const padX = Math.floor((DET_SIZE - nw) / 2), padY = Math.floor((DET_SIZE - nh) / 2);
-const lb = await sharp(photo).resize(nw, nh).extend({ top: padY, bottom: DET_SIZE - nh - padY, left: padX, right: DET_SIZE - nw - padX, background: '#727272' }).removeAlpha().raw().toBuffer();
-const x = new Float32Array(3 * DET_SIZE * DET_SIZE);
-for (let i = 0; i < DET_SIZE * DET_SIZE; i++) for (let c = 0; c < 3; c++) x[c * DET_SIZE * DET_SIZE + i] = lb[i * 3 + c] / 255;
 const sess = await ort.InferenceSession.create(modelPath);
+async function runTile(sx, sy, sw, sh) {
+  const scale = Math.min(DET_SIZE / sw, DET_SIZE / sh);
+  const nw = Math.round(sw * scale), nh = Math.round(sh * scale);
+  const padX = Math.floor((DET_SIZE - nw) / 2), padY = Math.floor((DET_SIZE - nh) / 2);
+  const lb = await sharp(photo).extract({ left: sx, top: sy, width: Math.min(sw, W - sx), height: Math.min(sh, H - sy) }).resize(nw, nh, { fit: 'fill' })
+    .extend({ top: padY, bottom: DET_SIZE - nh - padY, left: padX, right: DET_SIZE - nw - padX, background: '#727272' }).removeAlpha().raw().toBuffer();
+  const x = new Float32Array(3 * DET_SIZE * DET_SIZE);
+  for (let i = 0; i < DET_SIZE * DET_SIZE; i++) for (let c = 0; c < 3; c++) x[c * DET_SIZE * DET_SIZE + i] = lb[i * 3 + c] / 255;
+  const res = await sess.run({ [sess.inputNames[0]]: new ort.Tensor('float32', x, [1, 3, DET_SIZE, DET_SIZE]) });
+  const o = res[sess.outputNames[0]];
+  return decodeYolo(o.data, o.dims[2], { scale, padX, padY }, { conf: +(process.env.CONF || 0.3), iou: +(process.env.IOU || 0.7) })
+    .map((b) => ({ ...b, x1: b.x1 + sx, x2: b.x2 + sx, y1: b.y1 + sy, y2: b.y2 + sy }));
+}
 let t = Date.now();
-const res = await sess.run({ [sess.inputNames[0]]: new ort.Tensor('float32', x, [1, 3, DET_SIZE, DET_SIZE]) });
-const o = res[sess.outputNames[0]];
-const boxes = decodeYolo(o.data, o.dims[2], { scale, padX, padY }, { conf: +(process.env.CONF || 0.3), iou: +(process.env.IOU || 0.7) });
+const boxes = process.env.NOTILE ? await runTile(0, 0, W, H) : await detectCards(runTile, W, H);
 console.log(`検出 ${boxes.length} 枚（${Date.now() - t}ms）`);
 
 const regions = visibleRegions(boxes, W, H);
