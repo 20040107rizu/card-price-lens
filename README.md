@@ -13,7 +13,7 @@
 ```
 GitHub Actions（毎時7分）
   scripts/scrape.js   全ページ（約2,700件）を1.5秒おきに取得 → data/ に保存・差分を記録
-  scripts/embed.js    新しく増えたカード画像だけ特徴を計算（DINOv2-small）
+  scripts/embed.js    新しく増えたカード画像だけ特徴を計算（DINOv2-small → 4×4 マスの符号）
   data ブランチ       データ置き場（毎回1コミットに置きかえるので大きくならない）
   scripts/build-site.js → GitHub Pages に公開
 ```
@@ -21,12 +21,17 @@ GitHub Actions（毎時7分）
 - 取得に失敗して件数が急に2割以上減ったときは保存しない（「掲載終了」を大量に記録しないため）。
 
 ## 画像認識について
-- カード探し（`app/lib/detect.js`）：OpenCV.js でカードの縦横比の四角形を多めに拾い、まっすぐに直してから画像認識にかける。見本と 0.68 以上似ているものだけをカードとし、重なったものは一番似ているものを残す（値札・POP・ローダーの外枠が落ちる）。
-- テスト：`node scripts/eval-detect.js 写真.jpg 正解.json`
-- `app/lib/feature.js` をブラウザと Node で共用し、同じ前処理・同じモデルで特徴を出す。
-- 見本側は「小さく写って少しぼけた」版から特徴を作る（ショーケース越しの写真に近づける）。
+1. **カード探し**：カード検出AI（YOLO11n、`app/models/card-det.onnx`、ブラウザの onnxruntime-web で動く）が、
+   重なって一部しか見えないカードも含めて「カード本来の枠」を出す。学習は `train/make_dataset.py` で作った
+   「重ねて並べたカードの合成写真」で行う（ultralytics を使用。学習したモデルの扱いは AGPL-3.0 に従う）。
+2. **見えている範囲**：右隣・下の段のカードに隠れた部分を引く（右のカードが上・下の段が上に重なる並べ方とみなす）。
+3. **照らし合わせ**（`app/lib/feature.js`・`match.js`・`pipeline.js`。ブラウザと Node で共用）：
+   見えている範囲を DINOv2-small にかけ、絵を 4×4 のマスに分けてマスごとの特徴を 128 ビットの符号にする
+   （`app/models/pca-v5.bin` で変換）。見本側は「カードの左上だけ見える」版を 10 通り持ち、見えている割合が近い版と比べる。
+4. **同じカードの重ね置き**：細い帯しか見えないカードが右隣の同じ部分と同じ模様なら、同じカードとして枚数を数える。
 - 同じ絵柄で「未開封／開封」「Japan／Asia」だけが違うカードは、写真では見分けられない。候補として並べて出す。
-- 精度テスト：`node scripts/eval.js`（カード画像をわざと崩して検索し、当たる率を出す）
+- 実物の写真で通しテスト：`node scripts/eval-real.js 写真.jpg app/models/card-det.onnx 結果.png`
+  （`npm install` で入る onnxruntime-node を使う。`MONTAGE=見比べ.png IMGDIR=カード画像のフォルダ` で、写真と当たったカードを並べた絵も出す）
 
 ## 手元で動かす
 ```

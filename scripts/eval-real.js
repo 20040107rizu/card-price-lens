@@ -84,6 +84,6 @@ if (process.env.MONTAGE && process.env.IMGDIR) {
 if (process.env.DUMP) {
   await fs.writeFile(process.env.DUMP, JSON.stringify(cards.map((c, k) => {
     const top = c.root != null ? cards[c.root] : c; const card = top.matches ? byImg.get(top.matches[0].img) : null;
-    return { k: k + 1, box: [c.vis.x1, c.vis.y1, c.vis.x2, c.vis.y2].map(Math.round), fx: +c.fx.toFixed(3), fy: +c.fy.toFixed(3), guess: card?.n ?? null };
+    return { k: k + 1, score: +c.score.toFixed(3), strip: c.stripSim != null ? +c.stripSim.toFixed(3) : (c.coverRight ? "cov" : null), box: [c.vis.x1, c.vis.y1, c.vis.x2, c.vis.y2].map(Math.round), fx: +c.fx.toFixed(3), fy: +c.fy.toFixed(3), guess: card?.n ?? null };
   })));
 }

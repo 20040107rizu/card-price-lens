@@ -1,16 +1,18 @@
 // スキャン：カメラ（無音）で撮る → 写っているカードを自動で全部見つけて判定 → 一覧と合計を出す
 // 画像認識はすべてスマホのブラウザの中で動く（写真はどこにも送らない）。
 import { createExtractor, cellMean, imageUrl, SIZE, FEATURE_VERSION, PCA_PATH, selftestRgb, viewsFor } from './lib/feature.js';
-import { readingOrder } from './lib/detect.js';
 import { groupMatches, makeIndex, topMatches } from './lib/match.js';
-import { DET_SIZE, decodeYolo, visibleRegions, analyzeCards } from './lib/pipeline.js';
+import { DET_SIZE, decodeYolo, visibleRegions, analyzeCards, readingOrder } from './lib/pipeline.js';
 import { itemHtml, yen, esc } from './app.js';
 
 const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5';
 const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0-dev.20250409-89f8206ba4/dist/';
 const DET_MODEL = 'models/card-det.onnx'; // カードの位置を見つけるAI（train/ で学習）
+// 似ている度＝見本との符号の一致率（関係ないカードどうしでも 0.5 前後、99% は 0.6 以下）
 const MIN_SIM = 0.6; // これより似ていないものは「見つからない」扱い
-const SURE_SIM = 0.8; // これ以上なら自信あり
+const SURE_SIM = 0.65; // これ以上で、しかも
+const SURE_GAP = 0.015; // 2番目の候補（ちがう絵）よりこれだけ上なら自信あり
+const isSure = (b) => !b.pending && b.groups?.length > 0 && b.sim >= SURE_SIM && b.groups[0].sim - (b.groups[1]?.sim ?? 0) >= SURE_GAP;
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
@@ -246,7 +248,7 @@ function setZoom(z) {
   st.scrollTop = cy * st.scrollHeight - st.clientHeight / 2;
 }
 
-const level = (b) => (b.pending ? 'pending' : b.sim >= SURE_SIM ? 'sure' : 'unsure');
+const level = (b) => (b.pending ? 'pending' : isSure(b) ? 'sure' : 'unsure');
 
 function drawBoxes(temp) {
   const W = E.src.width;
@@ -292,7 +294,7 @@ function render() {
   const done = E.boxes.filter((b) => !b.pending && b.groups?.length);
   const total = done.reduce((s, b) => s + (groupEntries(b.groups[b.pick])[0]?.a || 0) * (b.count || 1), 0);
   const nCards = done.reduce((s, b) => s + (b.count || 1), 0);
-  const unsure = done.filter((b) => b.sim < SURE_SIM).length;
+  const unsure = done.filter((b) => !isSure(b)).length;
   $('#scan-sum').innerHTML = done.length
     ? `<b>${nCards}枚</b>${unsure ? `（<span class="unsure-t">要確認 ${unsure}</span>）` : ''}　合計 <b class="total">${yen(total)}</b><div class="note">※同じ絵で種類が違う（未開封など）ものは高いほうで合計</div>`
     : '';
@@ -311,7 +313,7 @@ function rowHtml(b, k) {
       <span class="row-thumb" data-k="${k}"></span>
       <img class="row-ref" src="${imageUrl(g.imgs[0])}" alt="" loading="lazy">
       <div class="row-main">
-        <div class="name">${b.sim < SURE_SIM ? '<span class="tag unsure-t">要確認</span>' : ''}${b.pick ? '<span class="tag">手で選択</span>' : ''}${esc(c0.n)}</div>
+        <div class="name">${!isSure(b) ? '<span class="tag unsure-t">要確認</span>' : ''}${b.pick ? '<span class="tag">手で選択</span>' : ''}${esc(c0.n)}</div>
         <div class="sub">${esc([c0.m, c0.r].filter(Boolean).join(' / '))}${entries.length > 1 ? `・${entries.length}種類` : ''}${b.partial ? '・一部が隠れたカード' : ''}</div>
       </div>
       <div class="price"><div class="now">${priceText(entries)}</div>${b.count > 1 ? `<div class="cnt">×${b.count}枚</div>` : ''}</div>
@@ -328,7 +330,7 @@ function rowHtml(b, k) {
   return `${head}<div class="sdetail">
       ${entries.length > 1 ? '<div class="note">同じ絵で種類が違うカード（未開封・Asia版など）は写真では区別できません。下の値段から選んでください</div>' : ''}
       ${entries.map((c) => itemHtml(c, `<div class="now">${yen(c.a)}</div>`)).join('')}
-      ${others ? `<details ${b.sim < SURE_SIM ? 'open' : ''}><summary class="note">ちがうときは：ほかの候補</summary><div class="alts">${others}</div></details>` : ''}
+      ${others ? `<details ${!isSure(b) ? 'open' : ''}><summary class="note">ちがうときは：ほかの候補</summary><div class="alts">${others}</div></details>` : ''}
       <button class="del" data-del="${k}">この枠を消す</button>
     </div>`;
 }
@@ -419,7 +421,7 @@ async function autoDetect() {
     showAuto(cards);
     const sec = ((performance.now() - t0) / 1000).toFixed(1);
     const shown = E.boxes.filter((b) => !b.manual);
-    const nUnsure = shown.filter((b) => !b.pending && b.sim < SURE_SIM).length;
+    const nUnsure = shown.filter((b) => !b.pending && !isSure(b)).length;
     msg(
       shown.length
         ? `${cards.length}枚見つけました（${sec}秒・${device}）。${nUnsure ? '黄色の枠は確かめてください。' : ''}見落としは「＋ 囲んで追加」で足せます`
@@ -436,7 +438,8 @@ function showAuto(cards) {
   const manual = E.boxes.filter((b) => b.manual);
   const rows = cards
     .map((c, i) => ({ c, i }))
-    .filter(({ c }) => c.root == null && c.matches);
+    // 縦に3割も見えていない細い切れはしは、カードではないことが多いので外す
+    .filter(({ c }) => c.root == null && c.matches && c.fy >= 0.3);
   const ordered = readingOrder(rows.map(({ c, i }) => ({ box: toBox(c.vis), c, i })));
   E.boxes = [
     ...ordered.map(({ c, i }) => {

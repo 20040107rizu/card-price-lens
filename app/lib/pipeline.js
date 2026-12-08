@@ -69,7 +69,7 @@ export function visibleRegions(boxes, imgW, imgH) {
 
 // env: { crop(x1, y1, x2, y2) → RGB(SIZE×SIZE), extract(rgb) → { cells, code } }
 // 返り値: 各カード { ...枠, matches, sim, sameAs（同じカードとみなした右隣の番号） }
-export const STRIP_SAME = 0.8; // 細い帯と右隣の同じ部分がこれ以上似ていれば同じカード
+export const STRIP_SAME = 0.72; // 細い帯と右隣の同じ部分がこれ以上似ていれば同じカード（実物の写真：同じ 0.67〜0.87、ちがう 0.45〜0.71）
 
 export async function analyzeCards(regions, idx, env, onProgress) {
   const out = regions.map((r) => ({ ...r }));
@@ -100,4 +100,17 @@ export async function analyzeCards(regions, idx, env, onProgress) {
     if (t !== r) r.root = out.indexOf(t);
   }
   return out;
+}
+
+// 一覧に並べる順（上の段から、段の中では左から）
+export function readingOrder(dets) {
+  const arr = [...dets].sort((a, b) => a.box.y + a.box.h / 2 - (b.box.y + b.box.h / 2));
+  const rows = [];
+  for (const d of arr) {
+    const cy = d.box.y + d.box.h / 2;
+    const row = rows.find((r) => Math.abs(r.cy - cy) < d.box.h * 0.5);
+    if (row) row.items.push(d);
+    else rows.push({ cy, items: [d] });
+  }
+  return rows.flatMap((r) => r.items.sort((a, b) => a.box.x - b.box.x));
 }
