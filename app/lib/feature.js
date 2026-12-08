@@ -3,14 +3,31 @@
 export const MODEL_ID = 'Xenova/dinov2-small';
 export const MODEL_DTYPE = 'fp32';
 export const SIZE = 224;
-export const FEATURE_VERSION = 'dinov2s-fp32-mean-v3';
+export const FEATURE_VERSION = 'dinov2s-fp32-mean-v4';
 // 見本側は「店で小さく写ったカード」に近づけるため、縮めて少しぼかした版の特徴を持つ
-// （テストで、きれいな画像のままより大きく当たりやすくなった）。1枚につき views 個のベクトル。
-// 150px 版だけ：普通 85%/悪条件 21%、150px＋100px：普通 82%/悪条件 37%（1位正解率、scripts/eval.js 相当のテスト）
+// （きれいな画像のままより当たりやすい）。1枚につき INDEX_VIEWS の数だけベクトルを持つ。
+// fx, fy：カードの左上から横 fx・縦 fy だけを使った版（ショーケースで重なって左上しか見えないカード用）。
+// width：カード全体の幅をこの px にしたときの大きさに縮める。
 export const INDEX_VIEWS = [
-  { width: 150, blur: 0.7, quality: 60 },
-  { width: 100, blur: 0.9, quality: 55 },
+  { fx: 1, fy: 1, width: 150, blur: 0.7, quality: 60 },
+  { fx: 1, fy: 1, width: 100, blur: 0.9, quality: 55 },
+  { fx: 1, fy: 0.65, width: 150, blur: 0.7, quality: 60 },
+  { fx: 0.62, fy: 1, width: 150, blur: 0.7, quality: 60 },
+  { fx: 0.62, fy: 0.65, width: 150, blur: 0.7, quality: 60 },
+  { fx: 0.33, fy: 1, width: 150, blur: 0.7, quality: 60 },
+  { fx: 0.33, fy: 0.65, width: 150, blur: 0.7, quality: 60 },
 ];
+
+// 見えている範囲（カード全体に対する割合）に近い見本の版を選ぶ
+export function viewsFor(fx, fy) {
+  fx = Math.min(1, fx);
+  fy = Math.min(1, fy);
+  let best = 1e9;
+  const dist = INDEX_VIEWS.map((v) => Math.abs(Math.log(v.fx / fx)) + Math.abs(Math.log(v.fy / fy)));
+  for (const d of dist) best = Math.min(best, d);
+  return dist.map((d, i) => (d - best < 1e-6 ? i : -1)).filter((i) => i >= 0);
+}
+
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 

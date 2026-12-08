@@ -18,8 +18,15 @@ export async function loadRgb(buf) {
 }
 
 // 店で撮ったときのように「小さく写って、少しぼけて、JPEG で荒れた」版を作る
-async function degrade(buf, { width, blur, quality }) {
-  return sharp(buf).removeAlpha().resize(width).blur(blur).jpeg({ quality }).toBuffer();
+// fx, fy があるときは、カードの左上の一部だけを切り出してから縮める
+async function degrade(buf, { fx = 1, fy = 1, width, blur, quality }) {
+  let img = sharp(buf).removeAlpha();
+  if (fx < 1 || fy < 1) {
+    // 切り出しと縮小を1回の処理で（途中で画像を保存しなおすと劣化して見本とずれる）
+    const m = await sharp(buf).metadata();
+    img = img.extract({ left: 0, top: 0, width: Math.round(m.width * fx), height: Math.round(m.height * fy) });
+  }
+  return img.resize(Math.max(20, Math.round(width * fx))).blur(blur).jpeg({ quality }).toBuffer();
 }
 
 async function download(url) {

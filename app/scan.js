@@ -1,13 +1,15 @@
 // スキャン：カメラ（無音）で撮る → 写っているカードを自動で全部見つけて判定 → 一覧と合計を出す
 // 画像認識はすべてスマホのブラウザの中で動く（写真はどこにも送らない）。
-import { createExtractor, imageUrl, SIZE, FEATURE_VERSION, QSCALE, selftestRgb } from './lib/feature.js';
-import { findCardQuads, warpQuad, pickDetections, readingOrder, cvReady, iou } from './lib/detect.js';
-import { topMatches, groupMatches } from './lib/match.js';
+import { createExtractor, imageUrl, SIZE, FEATURE_VERSION, selftestRgb, viewsFor } from './lib/feature.js';
+import { readingOrder } from './lib/detect.js';
+import { groupMatches } from './lib/match.js';
+import { DET_SIZE, decodeYolo, visibleRegions, analyzeCards, matchViews } from './lib/pipeline.js';
 import { itemHtml, yen, esc } from './app.js';
 
 const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5';
-const OPENCV_URL = 'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.12.0-release.1/dist/opencv.js';
-const MIN_SIM = 0.68; // これより似ていないものはカードとみなさない（POP・値札などを落とす）
+const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0-dev.20250409-89f8206ba4/dist/';
+const DET_MODEL = 'models/card-det.onnx'; // カードの位置を見つけるAI（train/ で学習）
+const MIN_SIM = 0.6; // これより似ていないものは「見つからない」扱い
 const SURE_SIM = 0.8; // これ以上なら自信あり
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -29,15 +31,15 @@ export function prepare(state) {
 
 /* ---------------- 準備（モデル・見本・OpenCV） ---------------- */
 const P = { model: null, index: null, cv: null };
-const progress = { model: 0, cv: 0 };
+const progress = { model: 0, det: 0 };
 function setModelState(html) {
   $('#model-state').innerHTML = html;
 }
 function showPrep() {
   const parts = [];
   if (progress.model < 1) parts.push(`画像認識 ${Math.round(progress.model * 100)}%`);
-  if (progress.cv < 1) parts.push(`カード検出 ${Math.round(progress.cv * 100)}%`);
-  setModelState(parts.length ? `<span class="spinner"></span> 準備中… ${parts.join('・')}（初回だけ合計約100MB。Wi-Fi のときにどうぞ）` : '✅ 準備ができました');
+  if (progress.det < 1) parts.push(`カード検出 ${Math.round(progress.det * 100)}%`);
+  setModelState(parts.length ? `<span class="spinner"></span> 準備中… ${parts.join('・')}（初回だけ合計約110MB。Wi-Fi のときにどうぞ）` : '✅ 準備ができました');
 }
 
 function loadIndex() {
@@ -101,33 +103,34 @@ function cosine(v, q8) {
   return s / Math.sqrt(n);
 }
 
-// 注意：cv は then を持つので、Promise の結果にそのまま渡すと無限ループになる。必ず { cv } に包む
-function loadCvBox() {
-  return (P.cv ||= new Promise((resolve, reject) => {
-    if (window.cv?.Mat) return resolve({ cv: window.cv });
-    const s = document.createElement('script');
-    s.src = OPENCV_URL;
-    s.async = true;
-    s.onload = async () => {
-      const box = await cvReady(window.cv);
-      progress.cv = 1;
-      showPrep();
-      resolve(box);
-    };
-    s.onerror = () => reject(new Error('OpenCV を読みこめませんでした'));
-    progress.cv = 0.01;
+// カードの位置を見つけるAI（YOLO）を onnxruntime-web で動かす
+function loadDetector() {
+  return (P.det ||= (async () => {
+    progress.det = 0.01;
     showPrep();
-    document.head.appendChild(s);
-  }).catch((e) => {
-    P.cv = null;
+    const ort = await import(`${ORT_URL}ort.wasm.min.mjs`);
+    ort.env.wasm.wasmPaths = ORT_URL;
+    const buf = await fetch(DET_MODEL).then((r) => {
+      if (!r.ok) throw new Error('カード検出AIを読みこめませんでした');
+      return r.arrayBuffer();
+    });
+    progress.det = 0.5;
+    showPrep();
+    const session = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'] });
+    progress.det = 1;
+    showPrep();
+    return { ort, session };
+  })().catch((e) => {
+    P.det = null;
     setModelState(`⚠️ カード検出の準備に失敗しました：${esc(e.message)}`);
     throw e;
   }));
 }
+
 // 一度に全部読むとメモリが足りなくなる端末があるので、順番に読む
 let warm = null;
 function warmUp() {
-  return (warm ||= loadCvBox()
+  return (warm ||= loadDetector()
     .then(() => loadIndex())
     .then(() => loadModel())
     .catch(() => {})
@@ -204,12 +207,10 @@ async function fromFile(file) {
 
 /* ---------------- 写真の画面 ---------------- */
 // boxes: [{ quad, box, groups, pick, sim, manual }]
-const E = { src: null, mat: null, boxes: [], open: -1, mode: 'pan', zoom: 1, run: 0 };
+const E = { src: null, boxes: [], open: -1, mode: 'pan', zoom: 1, run: 0 };
 
 function startEdit(canvas) {
   E.src = canvas;
-  E.mat?.delete();
-  E.mat = null;
   E.boxes = [];
   E.open = -1;
   const p = $('#photo');
@@ -246,17 +247,19 @@ const level = (b) => (b.pending ? 'pending' : b.sim >= SURE_SIM ? 'sure' : 'unsu
 
 function drawBoxes(temp) {
   const W = E.src.width;
-  const fs = Math.max(14, W / 80);
+  const fs = Math.max(12, W / 90);
+  const poly = (q) => `<polygon points="${q.map((p) => p.join(',')).join(' ')}" style="stroke-width:${fs / 6}"/>`;
+  // 番号は枠の内側の左上に出す（重なった並べ方だと、上に出すと上の段のカードにかぶる）
+  const label = (q, t) => {
+    const [lx, ly] = q[0];
+    return `<rect x="${lx}" y="${ly}" width="${fs * (String(t).length * 0.62 + 0.6)}" height="${fs * 1.2}" rx="${fs / 5}"/>
+      <text x="${lx + fs * 0.3}" y="${ly + fs * 0.95}" style="font-size:${fs}px">${t}</text>`;
+  };
   let svg = E.boxes
-    .map((b, k) => {
-      const pts = b.quad.map((p) => p.join(',')).join(' ');
-      const [lx, ly] = b.quad[0];
-      return `<g class="det ${level(b)} ${k === E.open ? 'open' : ''}" data-k="${k}">
-        <polygon points="${pts}" style="stroke-width:${fs / 5}"/>
-        <rect x="${lx}" y="${ly - fs * 1.25}" width="${fs * (String(k + 1).length * 0.65 + 0.7)}" height="${fs * 1.25}" rx="${fs / 5}"/>
-        <text x="${lx + fs * 0.35}" y="${ly - fs * 0.28}" style="font-size:${fs}px">${k + 1}</text>
-      </g>`;
-    })
+    .map((b, k) => `<g class="det ${level(b)} ${k === E.open ? 'open' : ''}" data-k="${k}">
+        ${poly(b.quad)}${(b.extra || []).map(poly).join('')}
+        ${label(b.quad, k + 1)}${(b.extra || []).map((q) => label(q, k + 1)).join('')}
+      </g>`)
     .join('');
   if (temp) svg += `<rect class="drawing" x="${temp.x}" y="${temp.y}" width="${temp.w}" height="${temp.h}" style="stroke-width:${fs / 5}"/>`;
   $('#boxes').innerHTML = svg;
@@ -284,10 +287,11 @@ function priceText(entries) {
 function render() {
   drawBoxes();
   const done = E.boxes.filter((b) => !b.pending && b.groups?.length);
-  const total = done.reduce((s, b) => s + (groupEntries(b.groups[b.pick])[0]?.a || 0), 0);
+  const total = done.reduce((s, b) => s + (groupEntries(b.groups[b.pick])[0]?.a || 0) * (b.count || 1), 0);
+  const nCards = done.reduce((s, b) => s + (b.count || 1), 0);
   const unsure = done.filter((b) => b.sim < SURE_SIM).length;
   $('#scan-sum').innerHTML = done.length
-    ? `<b>${done.length}枚</b>${unsure ? `（<span class="unsure-t">要確認 ${unsure}</span>）` : ''}　合計 <b class="total">${yen(total)}</b><div class="note">※同じ絵で種類が違う（未開封など）ものは高いほうで合計</div>`
+    ? `<b>${nCards}枚</b>${unsure ? `（<span class="unsure-t">要確認 ${unsure}</span>）` : ''}　合計 <b class="total">${yen(total)}</b><div class="note">※同じ絵で種類が違う（未開封など）ものは高いほうで合計</div>`
     : '';
   $('#results').innerHTML = E.boxes.map((b, k) => rowHtml(b, k)).join('');
   $$('#results .row-thumb').forEach((el) => el.replaceWith(thumbOf(E.boxes[+el.dataset.k])));
@@ -305,9 +309,9 @@ function rowHtml(b, k) {
       <img class="row-ref" src="${imageUrl(g.imgs[0])}" alt="" loading="lazy">
       <div class="row-main">
         <div class="name">${b.sim < SURE_SIM ? '<span class="tag unsure-t">要確認</span>' : ''}${b.pick ? '<span class="tag">手で選択</span>' : ''}${esc(c0.n)}</div>
-        <div class="sub">${esc([c0.m, c0.r].filter(Boolean).join(' / '))}${entries.length > 1 ? `・${entries.length}種類` : ''}</div>
+        <div class="sub">${esc([c0.m, c0.r].filter(Boolean).join(' / '))}${entries.length > 1 ? `・${entries.length}種類` : ''}${b.partial ? '・一部が隠れたカード' : ''}</div>
       </div>
-      <div class="price"><div class="now">${priceText(entries)}</div></div>
+      <div class="price"><div class="now">${priceText(entries)}</div>${b.count > 1 ? `<div class="cnt">×${b.count}枚</div>` : ''}</div>
     </button>`;
   if (k !== E.open) return head;
   // 開いた行：種類ごとの価格・ほかの候補・消す
@@ -327,47 +331,95 @@ function rowHtml(b, k) {
 }
 
 /* ---------------- 自動検出 ---------------- */
+// 写真の一部 → SIZE×SIZE の RGB（大きく縮めるときは段階的に縮めてギザギザを防ぐ）
+function cropRgb(x1, y1, x2, y2) {
+  let sx = Math.max(0, x1), sy = Math.max(0, y1);
+  let cw = Math.min(E.src.width, x2) - sx, ch = Math.min(E.src.height, y2) - sy;
+  let cur = E.src;
+  while (cw > SIZE * 2 || ch > SIZE * 2) {
+    const nw = Math.max(SIZE, Math.round(cw / 2)), nh = Math.max(SIZE, Math.round(ch / 2));
+    const t = document.createElement('canvas');
+    t.width = nw;
+    t.height = nh;
+    const g = t.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(cur, sx, sy, cw, ch, 0, 0, nw, nh);
+    cur = t;
+    sx = sy = 0;
+    cw = nw;
+    ch = nh;
+  }
+  const t = document.createElement('canvas');
+  t.width = t.height = SIZE;
+  const g = t.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(cur, sx, sy, cw, ch, 0, 0, SIZE, SIZE);
+  const d = g.getImageData(0, 0, SIZE, SIZE).data;
+  const rgb = new Uint8Array(SIZE * SIZE * 3);
+  for (let i = 0, j = 0; i < d.length; i += 4) {
+    rgb[j++] = d[i];
+    rgb[j++] = d[i + 1];
+    rgb[j++] = d[i + 2];
+  }
+  return rgb;
+}
+
+// 写真 → 640×640（余白つき）にして検出AIにかける
+async function detectBoxes({ ort, session }) {
+  const W = E.src.width, H = E.src.height;
+  const scale = Math.min(DET_SIZE / W, DET_SIZE / H);
+  const nw = Math.round(W * scale), nh = Math.round(H * scale);
+  const padX = Math.floor((DET_SIZE - nw) / 2), padY = Math.floor((DET_SIZE - nh) / 2);
+  const c = document.createElement('canvas');
+  c.width = c.height = DET_SIZE;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#727272';
+  g.fillRect(0, 0, DET_SIZE, DET_SIZE);
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(E.src, padX, padY, nw, nh);
+  const d = g.getImageData(0, 0, DET_SIZE, DET_SIZE).data;
+  const n = DET_SIZE * DET_SIZE;
+  const x = new Float32Array(3 * n);
+  for (let i = 0; i < n; i++) {
+    x[i] = d[i * 4] / 255;
+    x[n + i] = d[i * 4 + 1] / 255;
+    x[2 * n + i] = d[i * 4 + 2] / 255;
+  }
+  const res = await session.run({ [session.inputNames[0]]: new ort.Tensor('float32', x, [1, 3, DET_SIZE, DET_SIZE]) });
+  const o = res[session.outputNames[0]];
+  return decodeYolo(o.data, o.dims[2], { scale, padX, padY });
+}
+
+const toQuad = (v) => [[v.x1, v.y1], [v.x2, v.y1], [v.x2, v.y2], [v.x1, v.y2]];
+const toBox = (v) => ({ x: v.x1, y: v.y1, w: v.x2 - v.x1, h: v.y2 - v.y1 });
+
 async function autoDetect() {
   const run = ++E.run;
   const msg = (t) => ($('#scan-msg').innerHTML = t);
   try {
     msg('<span class="spinner"></span> カードを探す準備中…');
-    const { cv } = await loadCvBox();
+    const det = await loadDetector();
     if (run !== E.run) return;
     msg('<span class="spinner"></span> カードを探しています…');
     await new Promise((r) => setTimeout(r, 30));
-    const img = E.src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, E.src.width, E.src.height);
-    E.mat = cv.matFromImageData(img);
-    const cands = findCardQuads(cv, img);
-    msg(`<span class="spinner"></span> カードらしい形が ${cands.length} 個。画像認識の準備中…`);
+    const boxes = await detectBoxes(det);
+    const regions = visibleRegions(boxes, E.src.width, E.src.height);
+    // 判定する前に枠だけ先に出す
+    E.boxes = [...regions.map((r) => ({ quad: toQuad(r.vis), box: toBox(r.vis), pending: true, pick: 0, sim: 0 })), ...E.boxes.filter((b) => b.manual)];
+    render();
+    msg(`<span class="spinner"></span> ${boxes.length}枚見つけました。画像認識の準備中…`);
     const [{ extract, device }, idx] = await Promise.all([loadModel(), loadIndex()]);
     P.idxNow = idx;
-    // 1つずつ見本と照らし合わせ、カードと判定できたものから順に画面に出す
-    const scored = [];
     const t0 = performance.now();
-    for (const [n, c] of cands.entries()) {
-      if (run !== E.run) return;
-      // すでに「自信あり」と決まった枠とほぼ重なる候補は飛ばして時間を節約
-      if (scored.some((s) => s.sim >= 0.9 && iou(s.box, c.box) > 0.8)) continue;
-      const rots = c.landscape ? [90, 270] : [0];
-      let best = null;
-      for (const r of rots) {
-        const m = topMatches(idx, await extract(warpQuad(cv, E.mat, c.quad, SIZE, r)), 16);
-        if (!best || m[0].sim > best.sim) best = { ...c, sim: m[0].sim, matches: m, rot: r };
-      }
-      scored.push(best);
-      msg(`<span class="spinner"></span> 判定中… ${n + 1} / ${cands.length}`);
-      if (n % 4 === 3) {
-        showAuto(scored);
-        await new Promise((r) => setTimeout(r, 0));
-      }
-    }
-    showAuto(scored, true);
+    const cards = await analyzeCards(regions, idx, { crop: cropRgb, extract }, (k, n) => msg(`<span class="spinner"></span> 判定中… ${k} / ${n}`));
+    if (run !== E.run) return;
+    showAuto(cards);
     const sec = ((performance.now() - t0) / 1000).toFixed(1);
-    const nUnsure = E.boxes.filter((b) => b.sim < SURE_SIM).length;
+    const shown = E.boxes.filter((b) => !b.manual);
+    const nUnsure = shown.filter((b) => !b.pending && b.sim < SURE_SIM).length;
     msg(
-      E.boxes.length
-        ? `${E.boxes.length}枚見つけました（${sec}秒・${device}）。${nUnsure ? '黄色の枠は確かめてください。' : ''}見落としは「＋ 囲んで追加」で足せます`
+      shown.length
+        ? `${cards.length}枚見つけました（${sec}秒・${device}）。${nUnsure ? '黄色の枠は確かめてください。' : ''}見落としは「＋ 囲んで追加」で足せます`
         : '⚠️ カードが見つかりませんでした。もう少し近づくか、正面から撮ってください。「＋ 囲んで追加」で手で囲むこともできます',
     );
   } catch (e) {
@@ -376,14 +428,30 @@ async function autoDetect() {
   }
 }
 
-function showAuto(scored, final = false) {
+// 判定結果を一覧にする。右隣と同じカード（重ねて置かれた同じカード）は1行にまとめて枚数を数える
+function showAuto(cards) {
   const manual = E.boxes.filter((b) => b.manual);
-  const dets = readingOrder(pickDetections(scored, { minSim: MIN_SIM }));
+  const rows = cards
+    .map((c, i) => ({ c, i }))
+    .filter(({ c }) => c.root == null && c.matches);
+  const ordered = readingOrder(rows.map(({ c, i }) => ({ box: toBox(c.vis), c, i })));
   E.boxes = [
-    ...dets.map((d) => ({ quad: d.quad, box: d.box, groups: groupMatches(d.matches, S.byImg, P.idxNow), pick: 0, sim: d.sim })),
+    ...ordered.map(({ c, i }) => {
+      const copies = cards.filter((x) => x.root === i);
+      return {
+        quad: toQuad(c.vis),
+        box: toBox(c.vis),
+        extra: copies.map((x) => toQuad(x.vis)),
+        count: 1 + copies.length,
+        partial: c.fx < 0.9 || c.fy < 0.9,
+        groups: c.sim >= MIN_SIM ? groupMatches(c.matches, S.byImg, P.idxNow) : [],
+        pick: 0,
+        sim: c.sim,
+      };
+    }),
     ...manual,
   ];
-  if (final) E.open = -1;
+  E.open = -1;
   render();
 }
 
@@ -400,19 +468,20 @@ const rect = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.
 
 async function addManual(r) {
   const quad = [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]];
-  const b = { quad, box: r, pending: true, manual: true, pick: 0, sim: 0 };
+  const b = { quad, box: r, pending: true, manual: true, pick: 0, sim: 0, count: 1 };
   E.boxes.push(b);
   render();
   try {
-    const [{ cv }, { extract }, idx] = await Promise.all([loadCvBox(), loadModel(), loadIndex()]);
-    if (!E.mat) E.mat = cv.matFromImageData(E.src.getContext('2d').getImageData(0, 0, E.src.width, E.src.height));
+    const [{ extract }, idx] = await Promise.all([loadModel(), loadIndex()]);
+    // 縦横比から、カード全体を囲んだのか一部（上だけなど）を囲んだのかを見て、見本の版を選ぶ
+    const fy = Math.min(1, r.h / r.w / (88 / 63));
+    const views = fy > 0.85 ? [0, 1] : viewsFor(1, fy);
     // 囲み方のずれに強くするため、少し内側を切ったものでも調べる
-    const inset = (q, f) => {
-      const dx = r.w * f, dy = r.h * f;
-      return [[q[0][0] + dx, q[0][1] + dy], [q[1][0] - dx, q[1][1] + dy], [q[2][0] - dx, q[2][1] - dy], [q[3][0] + dx, q[3][1] - dy]];
-    };
-    const qs = [await extract(warpQuad(cv, E.mat, quad, SIZE)), await extract(warpQuad(cv, E.mat, inset(quad, 0.04), SIZE))];
-    const m = topMatches(idx, qs, 16);
+    const dx = r.w * 0.04, dy = r.h * 0.04;
+    const q1 = await extract(cropRgb(r.x, r.y, r.x + r.w, r.y + r.h));
+    const q2 = await extract(cropRgb(r.x + dx, r.y + dy, r.x + r.w - dx, r.y + r.h - dy));
+    const m1 = matchViews(idx, q1, views), m2 = matchViews(idx, q2, views);
+    const m = (m1[0].sim >= m2[0].sim ? m1 : m2);
     Object.assign(b, { pending: false, sim: m[0].sim, groups: groupMatches(m, S.byImg, idx) });
   } catch (e) {
     Object.assign(b, { pending: false, groups: [] });
@@ -450,7 +519,8 @@ function bindStage() {
   });
 }
 function tapAt(p) {
-  const k = E.boxes.findIndex((b) => p.x >= b.box.x && p.x <= b.box.x + b.box.w && p.y >= b.box.y && p.y <= b.box.y + b.box.h);
+  const inQ = (q) => p.x >= q[0][0] && p.x <= q[2][0] && p.y >= q[0][1] && p.y <= q[2][1];
+  const k = E.boxes.findIndex((b) => inQ(b.quad) || (b.extra || []).some(inQ));
   if (k < 0) return drawBoxes();
   E.open = k;
   render();
