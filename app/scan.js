@@ -15,11 +15,16 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 let S; // app.js のデータ
 let ready = false;
 
-export function prepare(state) {
+// アプリを開いたときにボタンだけつないでおく（重い準備はスキャン画面を開いたときに始める）
+export function bind(state) {
   S = state;
   if (ready) return;
   ready = true;
   bindUi();
+}
+export function prepare(state) {
+  bind(state);
+  warmUp();
 }
 
 /* ---------------- 準備（モデル・見本・OpenCV） ---------------- */
@@ -490,6 +495,4 @@ function bindUi() {
     }
   });
   bindStage();
-  // 画面を開いた時点で裏で準備を始めておく（店で待たないように）
-  warmUp();
 }

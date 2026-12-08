@@ -308,7 +308,7 @@ $('.tabs').addEventListener('click', (ev) => {
   $$('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
   $$('.tab').forEach((t) => t.classList.toggle('active', t.id === `tab-${currentTab}`));
   if (currentTab === 'updates') markSeen();
-  if (currentTab === 'scan') import('./scan.js').then((m) => m.prepare(S));
+  if (currentTab === 'scan') scanModule().then((m) => m.prepare(S));
   window.scrollTo(0, 0);
 });
 function markSeen() {
@@ -317,8 +317,13 @@ function markSeen() {
   $('#badge').hidden = true;
 }
 
+// スキャン画面のプログラムは先に読んでおく（開いてすぐ写真を選んでも取りこぼさないように）
+let scanP = null;
+const scanModule = () => (scanP ||= import('./scan.js'));
+
 loadData()
   .then(() => {
+    scanModule().then((m) => m.bind?.(S));
     if (currentTab === 'updates') markSeen();
   })
   .catch((e) => {
