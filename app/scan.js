@@ -1,6 +1,6 @@
 // スキャン：カメラ（無音）で撮る → 写っているカードを自動で全部見つけて判定 → 一覧と合計を出す
 // 画像認識はすべてスマホのブラウザの中で動く（写真はどこにも送らない）。
-import { createExtractor, cellMean, imageUrl, SIZE, FEATURE_VERSION, PCA_PATH, selftestRgb, viewsFor } from './lib/feature.js';
+import { createExtractor, cellMean, imageUrl, SIZE, FEATURE_VERSION, PCA_PATH, PATCH_PATH, PATCH_VERSION, selftestRgb, viewsFor } from './lib/feature.js';
 import { groupMatches, makeIndex, topMatches } from './lib/match.js';
 import { DET_SIZE, decodeYolo, detectCards, visibleRegions, analyzeCards, readingOrder } from './lib/pipeline.js';
 import { itemHtml, yen, esc } from './app.js';
@@ -12,7 +12,18 @@ const DET_MODEL = 'models/card-det.onnx'; // カードの位置を見つけるAI
 const MIN_SIM = 0.6; // これより似ていないものは「見つからない」扱い
 const SURE_SIM = 0.65; // これ以上で、しかも
 const SURE_GAP = 0.015; // 2番目の候補（ちがう絵）よりこれだけ上なら自信あり
-const isSure = (b) => !b.pending && b.groups?.length > 0 && b.sim >= SURE_SIM && b.groups[0].sim - (b.groups[1]?.sim ?? 0) >= SURE_GAP;
+// 細かい見くらべをしたとき：1位と「名前・型番がちがう」次の候補との点の差で決める
+// （店の写真の答え合わせで、差 0.03 以上なら 99% 正解）
+const SURE_SCORE_GAP = 0.03;
+function isSure(b) {
+  if (b.pending || !b.groups?.length) return false;
+  const g = b.groups;
+  if (g[0].score != null) {
+    const other = g.find((x) => x.key !== g[0].key);
+    return b.sim >= MIN_SIM && g[0].score - (other?.score ?? 0) >= SURE_SCORE_GAP;
+  }
+  return b.sim >= SURE_SIM && g[0].sim - (g[1]?.sim ?? 0) >= SURE_GAP;
+}
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
@@ -46,12 +57,16 @@ function showPrep() {
 
 function loadIndex() {
   return (P.index ||= (async () => {
-    const [meta, bin] = await Promise.all([
-      fetch(`data/emb.json?v=${S.fetchedAt}`).then((r) => r.json()),
-      fetch(`data/emb.bin?v=${S.fetchedAt}`).then((r) => r.arrayBuffer()),
-    ]);
+    const meta = await fetch(`data/emb.json?v=${S.fetchedAt}`).then((r) => r.json());
     if (meta.version !== FEATURE_VERSION) throw new Error('見本データの形式が古いです。ページを再読みこみしてください');
-    return makeIndex(meta, bin);
+    // .bin はカードが増えたときだけ変わる（binv）ので、毎時の更新ごとに読み直さない
+    const v = meta.binv || S.fetchedAt;
+    const [bin, patch] = await Promise.all([
+      fetch(`data/emb.bin?v=${v}`).then((r) => r.arrayBuffer()),
+      // 細かい見くらべ用（なくても動く）
+      meta.patchVersion === PATCH_VERSION ? fetch(`data/patch.bin?v=${v}`).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null) : null,
+    ]);
+    return makeIndex(meta, bin, patch);
   })().catch((e) => {
     P.index = null;
     throw e;
@@ -72,16 +87,17 @@ function loadModel() {
         showPrep();
       }
     };
-    const [idx, pca] = await Promise.all([
+    const [idx, pca, pdir] = await Promise.all([
       loadIndex(),
       fetch(`${PCA_PATH}?v=${FEATURE_VERSION}`).then((r) => r.arrayBuffer()).then((b) => new Float32Array(b)),
+      fetch(`${PATCH_PATH}?v=${PATCH_VERSION}`).then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => b && new Float32Array(b)).catch(() => null),
     ]);
     // GPU が使えれば速い。ただし端末によって結果がおかしくなることがあるので、決まった模様で答え合わせする
     // 先に GPU があるか確かめる（ないのに試すと、そのあと CPU でも動かなくなることがある）
     const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
     if (adapter) {
       try {
-        const ex = await createExtractor(T, { device: 'webgpu', progress_callback }, pca);
+        const ex = await createExtractor(T, { device: 'webgpu', progress_callback }, pca, pdir);
         if (idx.selftest && cosine(cellMean((await ex(selftestRgb())).cells), idx.selftest) > 0.98) {
           progress.model = 1;
           showPrep();
@@ -92,7 +108,7 @@ function loadModel() {
         console.warn('WebGPU が使えない', e);
       }
     }
-    const ex = await createExtractor(T, { progress_callback }, pca);
+    const ex = await createExtractor(T, { progress_callback }, pca, pdir);
     progress.model = 1;
     showPrep();
     return { extract: ex, device: 'CPU' };

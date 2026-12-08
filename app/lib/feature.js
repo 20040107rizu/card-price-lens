@@ -29,6 +29,15 @@ export const GRID = 4, CELLS = GRID * GRID, DIM = 384, BITS = 128;
 export const CODE_BYTES = (CELLS * BITS) / 8; // 1つの版あたり 256 バイト
 export const PCA_PATH = 'models/pca-v5.bin'; // 平均 DIM 個 + 向き BITS×DIM 個（float32）
 
+// 細かい見くらべ用：絵を 16×16 の小さな四角（パッチ）に分け、それぞれを 128 ビットの符号にしたもの。
+// 上の候補を、小さな四角ごとに「同じ場所（少しずれてもよい）に同じ模様があるか」で並べ直す。
+// 値札などで隠れたところは合わないだけなので、合う半分だけで点を付ける。
+// 符号にする向き（PATCH_PATH）は、店の写真の答え合わせ（train/labels）で学習したもの。
+export const PATCH_VERSION = 'p16b128-v1';
+export const PATCH_SIDE = 16, PATCHES = PATCH_SIDE * PATCH_SIDE, PATCH_BITS = 128;
+export const PATCH_BYTES = (PATCHES * PATCH_BITS) / 8; // 1枚あたり 4096 バイト
+export const PATCH_PATH = 'models/patch-v1.bin'; // 向き DIM×PATCH_BITS 個（float32、[d*PATCH_BITS+b]）
+
 // 見えている範囲（カード全体に対する割合）に近い見本の版を選ぶ
 export function viewsFor(fx, fy) {
   fx = Math.min(1, fx);
@@ -93,7 +102,7 @@ export function cellSim(a, b) {
 
 // T = transformers.js モジュール（Node なら import、ブラウザなら CDN から）
 // extract(rgb) → { cells, code }。cells はマスごとに単位ベクトル（CELLS×DIM）、code は見本と同じ形の符号
-export async function createExtractor(T, opts = {}, pca) {
+export async function createExtractor(T, opts = {}, pca, patchDir) {
   const model = await T.AutoModel.from_pretrained(MODEL_ID, { dtype: MODEL_DTYPE, ...opts });
   const encode = pca ? encoder(pca) : null;
 
@@ -118,8 +127,24 @@ export async function createExtractor(T, opts = {}, pca) {
       for (let j = 0; j < dim; j++) cells[c * DIM + j] += d[t * dim + j];
     }
     for (let c = 0; c < CELLS; c++) l2(cells.subarray(c * DIM, (c + 1) * DIM));
-    return { cells, code: encode ? encode(cells) : null };
+    return { cells, code: encode ? encode(cells) : null, patch: patchDir && tokens - 1 === PATCHES ? patchCode(d, dim, patchDir) : null };
   };
+}
+
+// パッチごとの特徴（最初の1つはまとめ用なので飛ばす）→ 符号。ビットの並びは見本の符号と同じ
+function patchCode(d, dim, P) {
+  const out = new Uint8Array(PATCH_BYTES);
+  const z = new Float32Array(PATCH_BITS);
+  for (let t = 0; t < PATCHES; t++) {
+    z.fill(0);
+    const base = (t + 1) * dim;
+    for (let j = 0; j < dim; j++) {
+      const v = d[base + j], row = j * PATCH_BITS;
+      for (let b = 0; b < PATCH_BITS; b++) z[b] += v * P[row + b];
+    }
+    for (let b = 0; b < PATCH_BITS; b++) if (z[b] > 0) out[(t * PATCH_BITS + b) >> 3] |= 1 << (b & 7);
+  }
+  return out;
 }
 
 // GPU（WebGPU）で計算した結果が正しいかを確かめるための、決まった模様の画像。

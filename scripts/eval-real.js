@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import sharp from 'sharp';
 import * as ort from 'onnxruntime-node';
 import * as T from '@huggingface/transformers';
-import { createExtractor, SIZE, PCA_PATH } from '../app/lib/feature.js';
+import { createExtractor, SIZE, PCA_PATH, PATCH_PATH } from '../app/lib/feature.js';
 import { makeIndex } from '../app/lib/match.js';
 import { DET_SIZE, decodeYolo, detectCards, visibleRegions, analyzeCards } from '../app/lib/pipeline.js';
 
@@ -32,9 +32,13 @@ console.log(`検出 ${boxes.length} 枚（${Date.now() - t}ms）`);
 const regions = visibleRegions(boxes, W, H);
 const m = JSON.parse(await fs.readFile('data/emb.json', 'utf8'));
 const b = await fs.readFile('data/emb.bin');
-const idx = makeIndex(m, b);
+const pbin = process.env.NOPATCH ? null : await fs.readFile('data/patch.bin').catch(() => null);
+const idx = makeIndex(m, b, pbin);
+const f32 = (x) => new Float32Array(x.buffer.slice(x.byteOffset, x.byteOffset + x.length));
 const pb = await fs.readFile(`app/${PCA_PATH}`);
-const ex = await createExtractor(T, {}, new Float32Array(pb.buffer.slice(pb.byteOffset, pb.byteOffset + pb.length)));
+const pp = await fs.readFile(`app/${PATCH_PATH}`).catch(() => null);
+const ex = await createExtractor(T, {}, f32(pb), pp && f32(pp));
+if (!idx.patch) console.log('（細かい見くらべなし）');
 const full = sharp(photo);
 const env = {
   crop: () => null,
@@ -119,4 +123,16 @@ if (process.env.LABEL) {
   }
   await fs.writeFile(`${dir}/${pid}.json`, JSON.stringify(out));
   console.log(`答え合わせ用 ${out.length} 枚`);
+}
+
+// 順位を調べる用（環境変数 RANKS=出力.json）：各カードの候補を上位300まで
+if (process.env.RANKS) {
+  const { topMatches } = await import('../app/lib/match.js');
+  const out = [];
+  for (const [k, c] of cards.entries()) {
+    if (c.root != null || !c.q) continue;
+    const r = topMatches(idx, c.q.code, c.views, 300);
+    out.push({ rr: c.matches.map((m) => [m.img, +(m.score ?? m.sim).toFixed(4)]), k: k + 1, fx: c.fx, fy: c.fy, box: [c.x1, c.y1, c.x2, c.y2], vis: c.vis, views: c.views, code: Buffer.from(c.q.code).toString('base64'), r: r.map((m) => [m.img, +m.sim.toFixed(4)]) });
+  }
+  await fs.writeFile(process.env.RANKS, JSON.stringify(out));
 }

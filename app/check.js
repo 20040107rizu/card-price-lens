@@ -15,9 +15,14 @@ const byImg = new Map();
 for (const c of cardsData.cards) if (c.i != null && !byImg.has(c.i)) byImg.set(c.i, c);
 const imgs = [...byImg.values()];
 const label = (i) => { const c = byImg.get(i); return c ? `${c.n} ${c.m} ${c.r}` : `#${i}`; };
-const norm = (s) => s.normalize('NFKC').toLowerCase().replace(/[・\s-]/g, '');
+// ひらがな→カタカナ、全角半角・記号のちがいを無視
+const norm = (s) => (s || '').normalize('NFKC').toLowerCase()
+  .replace(/[\u3041-\u3096]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 0x60))
+  .replace(/[・･\s\-ー!！.。・'’"“”()（）\[\]［］]/g, '');
+const hay = new Map();
+for (const c of byImg.values()) hay.set(c.i, norm([c.n, c.m, c.r, c.x, c.p, c.e].join(' ')));
 
-let cur = 0, hideDone = true;
+let cur = 0, hideDone = true, onlyX = false;
 
 function progress() {
   const all = sets.flat(), n = all.filter((it) => ans[it.id] != null).length;
@@ -67,10 +72,15 @@ function itemEl(it) {
   const search = el.querySelector('.search'), input = search.querySelector('input'), res = search.querySelector('.res');
   el.querySelector('.find').onclick = () => { search.classList.toggle('open'); input.focus(); };
   input.oninput = () => {
-    const q = norm(input.value); res.innerHTML = '';
-    if (q.length < 1) return;
-    imgs.filter((c) => norm(c.n).includes(q) || norm(c.m || '').includes(q)).slice(0, 40)
-      .forEach((c) => res.append(candButton(it, c.i)));
+    // スペースで区切った言葉が全部入っているカード（例：「ルフィ パラレル」「ナミ op01」）
+    const words = input.value.split(/[\s　]+/).map(norm).filter(Boolean); res.innerHTML = '';
+    if (!words.length) return;
+    const hit = imgs.filter((c) => words.every((w) => hay.get(c.i).includes(w)));
+    const info = document.createElement('div');
+    info.style.cssText = 'grid-column:1/-1;font-size:12px;color:var(--dim)';
+    info.textContent = hit.length > 120 ? `${hit.length}件（多いので最初の120件。スペースで言葉を足すとしぼれます）` : `${hit.length}件`;
+    res.append(info);
+    hit.slice(0, 120).forEach((c) => res.append(candButton(it, c.i)));
   };
   return el;
 }
@@ -82,7 +92,7 @@ function render(changedId) {
     if (old && it) {
       const nu = itemEl(it);
       old.replaceWith(nu);
-      if (hideDone && ans[changedId] != null) nu.hidden = true;
+      if (!onlyX && hideDone && ans[changedId] != null) nu.hidden = true;
     }
     progress();
     return;
@@ -90,7 +100,8 @@ function render(changedId) {
   const list = $('#list'); list.innerHTML = '';
   for (const it of sets[cur]) {
     const el = itemEl(it);
-    if (hideDone && ans[it.id] != null) el.hidden = true;
+    if (onlyX) el.hidden = ans[it.id] !== 'x';
+    else if (hideDone && ans[it.id] != null) el.hidden = true;
     list.append(el);
   }
   progress();
@@ -102,6 +113,7 @@ PHOTOS.forEach((p, k) => {
   $('#photos').append(b);
 });
 $('#hideDone').onclick = (e) => { hideDone = !hideDone; e.target.classList.toggle('on', hideDone); render(); };
+$('#onlyX').onclick = (e) => { onlyX = !onlyX; e.target.classList.toggle('on', onlyX); render(); };
 $('#copy').onclick = async () => {
   const text = 'ANS1 ' + Object.entries(ans).map(([k, v]) => `${k}:${v}`).join(',');
   const out = $('#out'); out.hidden = false; out.value = text;

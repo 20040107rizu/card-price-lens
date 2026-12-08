@@ -4,7 +4,7 @@
 //   3. 見えている範囲を切り出し、見本の「同じ割合だけ見える版」と照らし合わせる
 //   4. 細い帯しか見えないカードが右隣と同じ模様なら「同じカードが重なっている」とみなす
 import { viewsFor, cellSim } from './feature.js';
-import { topMatches } from './match.js';
+import { topMatches, rerank, RERANK_K } from './match.js';
 
 export const DET_SIZE = 640;
 
@@ -89,7 +89,7 @@ export async function analyzeCards(regions, idx, env, onProgress) {
       if (r.stripSim > STRIP_SAME) r.sameAs = out.findIndex((x) => x.x1 === o.x1 && x.y1 === o.y1);
     }
     r.views = viewsFor(r.fx, r.fy);
-    r.matches = topMatches(idx, r.q.code, r.views);
+    r.matches = rerank(idx, r.q.patch, r.fx, r.fy, topMatches(idx, r.q.code, r.views, RERANK_K));
     r.sim = r.matches[0].sim;
     onProgress?.(++done, out.length);
   }
