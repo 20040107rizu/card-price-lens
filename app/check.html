@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14161c">
+<meta name="robots" content="noindex">
+<title>答え合わせ</title>
+<style>
+:root { --bg:#14161c; --panel:#1d2028; --line:#2c303b; --text:#e9ebf0; --dim:#9097a6; --accent:#f0b429; --ok:#3ccf8e; --ng:#ff5c5c; }
+* { box-sizing: border-box; }
+html, body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,"Hiragino Sans",sans-serif; }
+header { background:var(--bg); border-bottom:1px solid var(--line); padding:8px 10px calc(8px); }
+h1 { font-size:17px; margin:0 0 6px; }
+.row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+button { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:7px 10px; }
+button.on { border-color:var(--accent); color:var(--accent); }
+button.main { position:fixed; right:12px; bottom:calc(14px + env(safe-area-inset-bottom)); z-index:9; box-shadow:0 2px 10px #000a; background:var(--accent); color:#111; border-color:var(--accent); font-weight:bold; }
+#prog { font-size:13px; color:var(--dim); }
+.help { font-size:13px; color:var(--dim); margin:8px 10px; line-height:1.5; }
+.item { margin:10px; padding:10px; background:var(--panel); border:1px solid var(--line); border-radius:12px; }
+.item.done { opacity:.55; }
+.item.done .cands, .item.done .tools { display:none; }
+.head { display:flex; gap:10px; align-items:flex-start; }
+.head img { width:120px; border-radius:6px; background:#000; }
+.head .info { font-size:14px; flex:1; }
+.head .ans { margin-top:6px; color:var(--ok); font-weight:bold; }
+.head .ans.x { color:var(--ng); }
+.cands { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-top:8px; }
+.cand { background:#000; border:2px solid transparent; border-radius:8px; padding:0; overflow:hidden; text-align:left; }
+.cand img { width:100%; aspect-ratio:63/88; object-fit:cover; display:block; }
+.cand span { display:block; font-size:10px; padding:2px 3px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.cand.sel { border-color:var(--ok); }
+.tools { display:flex; gap:6px; margin-top:8px; flex-wrap:wrap; }
+.search { width:100%; margin-top:8px; display:none; }
+.search input { width:100%; font:inherit; padding:8px; border-radius:8px; border:1px solid var(--line); background:#0e1014; color:var(--text); }
+.search.open { display:block; }
+textarea { width:calc(100% - 20px); margin:10px; height:120px; background:#0e1014; color:var(--text); border:1px solid var(--line); border-radius:8px; font-size:12px; }
+#photos button { padding:5px 8px; font-size:13px; }
+#list { padding-bottom:70px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>答え合わせ（読み取りの勉強用）</h1>
+  <div class="row" id="photos"></div>
+  <div class="row" style="margin-top:6px">
+    <span id="prog"></span>
+    <button id="hideDone" class="on">済みをかくす</button>
+    <button id="copy" class="main">結果をコピー</button>
+  </div>
+  <textarea id="out" readonly hidden></textarea>
+</header>
+<p class="help">左の写真の切り抜きと<b>同じカード</b>を下の候補からタップしてください。<br>
+候補にないときは「🔍 さがす」で名前か型番（OP01-016 など）を入れて選びます。<br>
+カードじゃない・見えなくてわからないときは「✕ カードじゃない／わからない」。<br>
+選んだ結果はこのスマホに残るので、途中でやめても大丈夫です。終わったら「結果をコピー」して、チャットに貼ってください。</p>
+<div id="list"></div>
+<script type="module" src="check.js"></script>
+</body>
+</html>

@@ -101,3 +101,22 @@ if (process.env.DUMPQ) {
   await fs.writeFile(process.env.DUMPQ + '.bin', buf);
   await fs.writeFile(process.env.DUMPQ + '.json', JSON.stringify(ok.map((c) => ({ views: c.views, img: c.matches?.[0]?.img, k: cards.indexOf(c) + 1 }))));
 }
+
+// 答え合わせページ用（環境変数 LABEL=出力フォルダ と LABELID=写真の名前）：見えている部分の切り抜きと候補
+if (process.env.LABEL) {
+  const dir = process.env.LABEL, pid = process.env.LABELID || 'p';
+  await fs.mkdir(dir, { recursive: true });
+  const out = [];
+  for (const [k, c] of cards.entries()) {
+    if (c.root != null || !c.matches) continue;
+    const v = c.vis, pad = 0.08 * (v.x2 - v.x1);
+    const left = Math.max(0, Math.round(v.x1 - pad)), top = Math.max(0, Math.round(v.y1 - pad));
+    const width = Math.min(W - left, Math.round(v.x2 - v.x1 + 2 * pad)), height = Math.min(H - top, Math.round(v.y2 - v.y1 + 2 * pad));
+    const name = `${pid}-${k + 1}.jpg`;
+    await sharp(photo).extract({ left, top, width, height }).resize({ height: 300, width: 300, fit: 'inside' }).jpeg({ quality: 82 }).toFile(`${dir}/${name}`);
+    const cands = [...new Set(c.matches.map((m) => m.img))].slice(0, 8);
+    out.push({ id: `${pid}-${k + 1}`, crop: name, cands, sim: +c.sim.toFixed(3) });
+  }
+  await fs.writeFile(`${dir}/${pid}.json`, JSON.stringify(out));
+  console.log(`答え合わせ用 ${out.length} 枚`);
+}
