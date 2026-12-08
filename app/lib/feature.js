@@ -57,3 +57,17 @@ export function quantize(v) {
   for (let i = 0; i < v.length; i++) q[i] = Math.max(-127, Math.min(127, Math.round(v[i] * QSCALE)));
   return q;
 }
+
+// GPU（WebGPU）で計算した結果が正しいかを確かめるための、決まった模様の画像。
+// Node で計算した特徴を emb.json の selftest に入れておき、ブラウザで同じになるかを見る。
+export function selftestRgb() {
+  const rgb = new Uint8Array(SIZE * SIZE * 3);
+  for (let y = 0; y < SIZE; y++)
+    for (let x = 0; x < SIZE; x++) {
+      const i = (y * SIZE + x) * 3;
+      rgb[i] = (x * 7 + y * 3) & 255;
+      rgb[i + 1] = ((x ^ y) * 5) & 255;
+      rgb[i + 2] = Math.round(128 + 127 * Math.sin(x / 9) * Math.cos(y / 13));
+    }
+  return rgb;
+}

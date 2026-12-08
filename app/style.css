@@ -135,12 +135,45 @@ a { color: var(--accent); }
 .stage.select { touch-action: none; }
 .stage-inner { position: relative; width: 100%; }
 .stage canvas { display: block; width: 100%; height: auto; }
-#boxes { position: absolute; inset: 0; }
-.box { position: absolute; border: 2px solid var(--accent); box-shadow: 0 0 0 1px #000; border-radius: 3px; }
-.box b { position: absolute; left: -2px; top: -20px; background: var(--accent); color: #000; font-size: 11px; padding: 1px 5px; border-radius: 4px 4px 4px 0; }
-.box.active { border-color: #fff; }
-.box.active b { background: #fff; }
-.box.drawing { border-style: dashed; }
+#boxes { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.det polygon { fill: rgba(60, 207, 142, .10); stroke: #3ccf8e; }
+.det rect { fill: #3ccf8e; }
+.det text { fill: #04140c; font-weight: 800; font-family: sans-serif; }
+.det.unsure polygon { fill: rgba(240, 180, 41, .12); stroke: #f0b429; stroke-dasharray: 8 5; }
+.det.unsure rect { fill: #f0b429; }
+.det.pending polygon { fill: none; stroke: #9097a6; stroke-dasharray: 4 4; }
+.det.pending rect { fill: #9097a6; }
+.det.open polygon { stroke: #fff; fill: rgba(255, 255, 255, .15); }
+.det.open rect { fill: #fff; }
+#boxes .drawing { fill: none; stroke: #fff; stroke-dasharray: 10 6; }
+
+.scan-sum { padding: 4px 14px 2px; font-size: 15px; }
+.scan-sum .total { font-size: 20px; color: var(--accent); }
+.unsure-t { color: var(--accent); }
+.srow {
+  display: grid; grid-template-columns: 26px 40px 40px 1fr auto; gap: 8px; align-items: center;
+  width: 100%; text-align: left; margin: 6px 0; padding: 6px 8px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+}
+.srow.unsure { border-color: var(--accent); }
+.srow canvas, .srow .row-ref { width: 40px; height: 56px; object-fit: cover; border-radius: 3px; background: #000; }
+.srow .num { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 6px; background: var(--new); color: #04140c; font-weight: 800; font-size: 12px; }
+.srow.unsure .num { background: var(--accent); }
+.srow .num.pending { background: var(--gone); }
+.srow .name { font-weight: 600; font-size: 14px; line-height: 1.3; }
+.srow .sub { color: var(--dim); font-size: 11px; }
+.srow .price .now { font-weight: 700; font-size: 14px; text-align: right; }
+.sdetail { margin: -2px 4px 10px; padding: 8px; border: 1px solid var(--line); border-top: 0; border-radius: 0 0 12px 12px; }
+.sdetail .item { background: var(--bg); }
+.alts { display: grid; gap: 6px; margin-top: 6px; }
+.alt { display: grid; grid-template-columns: 44px 1fr auto; gap: 8px; align-items: center; text-align: left; padding: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
+.alt img { width: 44px; border-radius: 3px; }
+.alt .name { font-size: 13px; font-weight: 600; }
+.alt .sub { font-size: 11px; color: var(--dim); }
+.alt .now { font-size: 13px; font-weight: 700; }
+.alt .pick { font-size: 12px; color: var(--accent); }
+.del { margin-top: 8px; border: 1px solid var(--line); background: none; color: var(--up); border-radius: 999px; padding: 5px 12px; font-size: 12px; }
+details summary { cursor: pointer; padding: 6px 0; }
 
 .res-h { display: flex; gap: 10px; align-items: center; padding: 10px 4px 2px; }
 .res-h canvas { width: 46px; height: 64px; border-radius: 4px; border: 1px solid var(--line); }

@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import * as T from '@huggingface/transformers';
-import { createExtractor, quantize, imageUrl, SIZE, FEATURE_VERSION, INDEX_VIEWS } from '../app/lib/feature.js';
+import { createExtractor, quantize, imageUrl, SIZE, FEATURE_VERSION, INDEX_VIEWS, selftestRgb } from '../app/lib/feature.js';
 
 const DATA_DIR = process.env.DATA_DIR || 'data';
 const UA = 'Mozilla/5.0 (compatible; card-price-lens/1.0)';
@@ -54,9 +54,10 @@ async function main() {
   const have = new Set(meta.ids);
   const todo = [...new Set(cards.map((c) => c.i).filter((i) => i != null && !have.has(i)))];
   console.log(`特徴あり ${have.size} / 新しく計算 ${todo.length}`);
-  if (!todo.length) return;
+  if (!todo.length && meta.selftest) return;
 
   const extract = await createExtractor(T);
+  const selftest = Array.from(quantize(await extract(selftestRgb())));
   let done = 0, failed = 0, clipped = 0;
   const queue = [...todo];
   async function worker() {
@@ -91,7 +92,7 @@ async function main() {
   await fs.writeFile(path.join(DATA_DIR, 'emb.bin'), out);
   await fs.writeFile(
     path.join(DATA_DIR, 'emb.json'),
-    JSON.stringify({ version: FEATURE_VERSION, dim: meta.dim, views, ids: keep.map(([id]) => id) }),
+    JSON.stringify({ version: FEATURE_VERSION, dim: meta.dim, views, ids: keep.map(([id]) => id), selftest }),
   );
   console.log(`保存 ${keep.length} 件（失敗 ${failed}、はみ出し値 ${clipped}）`);
 }

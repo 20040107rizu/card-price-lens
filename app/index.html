@@ -70,7 +70,7 @@
   <!-- スキャン -->
   <section id="tab-scan" class="tab">
     <div id="scan-start" class="scan-start">
-      <p>ショーケースを撮って、調べたいカードを指で囲むと、同じカードの買取価格を探します。</p>
+      <p>ショーケースを撮ると、写っているカードを全部見つけて、1枚ずつ買取価格を出します。</p>
       <button id="cam-open" class="big">📷 カメラを起動</button>
       <label class="big ghost">🖼 写真から選ぶ<input id="file" type="file" accept="image/*" hidden></label>
       <p class="note">このアプリの撮影は動画から1コマを切り出すので、シャッター音は鳴りません。<br>写真はスマホの外には送られません。</p>
@@ -91,8 +91,8 @@
       <div class="edit-bar">
         <button id="retake">↺ 撮り直す</button>
         <div class="seg" id="mode">
-          <button data-v="select" class="on">⬚ 囲む</button>
-          <button data-v="pan">✋ 動かす</button>
+          <button data-v="pan" class="on">✋ 見る</button>
+          <button data-v="select">＋ 囲んで追加</button>
         </div>
         <div class="seg" id="zoom">
           <button data-v="1" class="on">1×</button>
@@ -103,10 +103,11 @@
       <div id="stage" class="stage">
         <div id="stage-inner" class="stage-inner">
           <canvas id="photo"></canvas>
-          <div id="boxes"></div>
+          <svg id="boxes" preserveAspectRatio="none"></svg>
         </div>
       </div>
-      <div id="scan-msg" class="note center">カードを1枚ずつ、指でなぞって四角く囲んでください</div>
+      <div id="scan-msg" class="note center"></div>
+      <div id="scan-sum" class="scan-sum"></div>
       <div id="results" class="list"></div>
     </div>
   </section>

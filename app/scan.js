@@ -1,15 +1,19 @@
-// スキャン：カメラ（無音）→ 写真の上でカードを囲む → ブラウザの中で特徴を計算して近いカードを探す
-import { createExtractor, imageUrl, SIZE, FEATURE_VERSION, QSCALE } from './lib/feature.js';
-import { openDetail, itemHtml, yen, esc } from './app.js';
+// スキャン：カメラ（無音）で撮る → 写っているカードを自動で全部見つけて判定 → 一覧と合計を出す
+// 画像認識はすべてスマホのブラウザの中で動く（写真はどこにも送らない）。
+import { createExtractor, imageUrl, SIZE, FEATURE_VERSION, QSCALE, selftestRgb } from './lib/feature.js';
+import { findCardQuads, warpQuad, pickDetections, readingOrder, cvReady, iou } from './lib/detect.js';
+import { topMatches, groupMatches } from './lib/match.js';
+import { itemHtml, yen, esc } from './app.js';
 
 const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5';
+const OPENCV_URL = 'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.12.0-release.1/dist/opencv.js';
+const MIN_SIM = 0.68; // これより似ていないものはカードとみなさない（POP・値札などを落とす）
+const SURE_SIM = 0.8; // これ以上なら自信あり
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
 let S; // app.js のデータ
 let ready = false;
-let extractorP = null;
-let indexP = null;
 
 export function prepare(state) {
   S = state;
@@ -18,38 +22,21 @@ export function prepare(state) {
   bindUi();
 }
 
-/* ---------------- モデルと見本データ ---------------- */
+/* ---------------- 準備（モデル・見本・OpenCV） ---------------- */
+const P = { model: null, index: null, cv: null };
+const progress = { model: 0, cv: 0 };
 function setModelState(html) {
   $('#model-state').innerHTML = html;
 }
-function loadModel() {
-  if (extractorP) return extractorP;
-  extractorP = (async () => {
-    setModelState('<span class="spinner"></span> 画像認識の準備中…（初回だけ約90MBダウンロード。Wi-Fi のときにどうぞ）');
-    const T = await import(TRANSFORMERS_URL);
-    T.env.allowLocalModels = false;
-    const files = {};
-    const ex = await createExtractor(T, {
-      progress_callback: (p) => {
-        if (p.status === 'progress' && p.total) {
-          files[p.file] = [p.loaded, p.total];
-          const [l, t] = Object.values(files).reduce((a, [x, y]) => [a[0] + x, a[1] + y], [0, 0]);
-          setModelState(`<span class="spinner"></span> 画像認識の準備中… ${Math.round((l / t) * 100)}%`);
-        }
-      },
-    });
-    setModelState('✅ 画像認識の準備ができました');
-    return ex;
-  })().catch((e) => {
-    extractorP = null;
-    setModelState(`⚠️ 画像認識の準備に失敗しました：${esc(e.message)}`);
-    throw e;
-  });
-  return extractorP;
+function showPrep() {
+  const parts = [];
+  if (progress.model < 1) parts.push(`画像認識 ${Math.round(progress.model * 100)}%`);
+  if (progress.cv < 1) parts.push(`カード検出 ${Math.round(progress.cv * 100)}%`);
+  setModelState(parts.length ? `<span class="spinner"></span> 準備中… ${parts.join('・')}（初回だけ合計約100MB。Wi-Fi のときにどうぞ）` : '✅ 準備ができました');
 }
+
 function loadIndex() {
-  if (indexP) return indexP;
-  indexP = (async () => {
+  return (P.index ||= (async () => {
     const [meta, bin] = await Promise.all([
       fetch(`data/emb.json?v=${S.fetchedAt}`).then((r) => r.json()),
       fetch(`data/emb.bin?v=${S.fetchedAt}`).then((r) => r.arrayBuffer()),
@@ -57,17 +44,95 @@ function loadIndex() {
     if (meta.version !== FEATURE_VERSION) throw new Error('見本データの形式が古いです。ページを再読みこみしてください');
     return { ...meta, views: meta.views || 1, vec: new Int8Array(bin) };
   })().catch((e) => {
-    indexP = null;
+    P.index = null;
     throw e;
-  });
-  return indexP;
+  }));
+}
+
+function loadModel() {
+  return (P.model ||= (async () => {
+    showPrep();
+    const T = await import(TRANSFORMERS_URL);
+    T.env.allowLocalModels = false;
+    const files = {};
+    const progress_callback = (p) => {
+      if (p.status === 'progress' && p.total) {
+        files[p.file] = [p.loaded, p.total];
+        const [l, t] = Object.values(files).reduce((a, [x, y]) => [a[0] + x, a[1] + y], [0, 0]);
+        progress.model = l / t;
+        showPrep();
+      }
+    };
+    const idx = await loadIndex();
+    // GPU が使えれば速い。ただし端末によって結果がおかしくなることがあるので、決まった模様で答え合わせする
+    // 先に GPU があるか確かめる（ないのに試すと、そのあと CPU でも動かなくなることがある）
+    const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
+    if (adapter) {
+      try {
+        const ex = await createExtractor(T, { device: 'webgpu', progress_callback });
+        if (idx.selftest && cosine(await ex(selftestRgb()), idx.selftest) > 0.98) {
+          progress.model = 1;
+          showPrep();
+          return { extract: ex, device: 'GPU' };
+        }
+        console.warn('WebGPU の結果が合わないので CPU で計算する');
+      } catch (e) {
+        console.warn('WebGPU が使えない', e);
+      }
+    }
+    const ex = await createExtractor(T, { progress_callback });
+    progress.model = 1;
+    showPrep();
+    return { extract: ex, device: 'CPU' };
+  })().catch((e) => {
+    P.model = null;
+    setModelState(`⚠️ 画像認識の準備に失敗しました：${esc(e.message)}`);
+    throw e;
+  }));
+}
+function cosine(v, q8) {
+  let s = 0, n = 0;
+  for (let i = 0; i < v.length; i++) ((s += v[i] * q8[i]), (n += q8[i] * q8[i]));
+  return s / Math.sqrt(n);
+}
+
+// 注意：cv は then を持つので、Promise の結果にそのまま渡すと無限ループになる。必ず { cv } に包む
+function loadCvBox() {
+  return (P.cv ||= new Promise((resolve, reject) => {
+    if (window.cv?.Mat) return resolve({ cv: window.cv });
+    const s = document.createElement('script');
+    s.src = OPENCV_URL;
+    s.async = true;
+    s.onload = async () => {
+      const box = await cvReady(window.cv);
+      progress.cv = 1;
+      showPrep();
+      resolve(box);
+    };
+    s.onerror = () => reject(new Error('OpenCV を読みこめませんでした'));
+    progress.cv = 0.01;
+    showPrep();
+    document.head.appendChild(s);
+  }).catch((e) => {
+    P.cv = null;
+    setModelState(`⚠️ カード検出の準備に失敗しました：${esc(e.message)}`);
+    throw e;
+  }));
+}
+// 一度に全部読むとメモリが足りなくなる端末があるので、順番に読む
+let warm = null;
+function warmUp() {
+  return (warm ||= loadCvBox()
+    .then(() => loadIndex())
+    .then(() => loadModel())
+    .catch(() => {})
+    .finally(() => (warm = null)));
 }
 
 /* ---------------- カメラ（シャッター音なし） ---------------- */
 let stream = null;
 async function openCamera() {
-  loadModel().catch(() => {});
-  loadIndex().catch(() => {});
+  warmUp();
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
@@ -81,7 +146,6 @@ async function openCamera() {
   v.srcObject = stream;
   $('#cam').hidden = false;
   await v.play().catch(() => {});
-  // 対応している端末ではズーム（光学/デジタル）を使えるようにする
   const track = stream.getVideoTracks()[0];
   const cap = track.getCapabilities?.() || {};
   const z = $('#cam-zoom');
@@ -119,8 +183,7 @@ function shoot() {
   startEdit(c);
 }
 async function fromFile(file) {
-  loadModel().catch(() => {});
-  loadIndex().catch(() => {});
+  warmUp();
   const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(async () => {
     const img = new Image();
     img.src = URL.createObjectURL(file);
@@ -134,25 +197,30 @@ async function fromFile(file) {
   startEdit(c);
 }
 
-/* ---------------- 写真の上で囲む ---------------- */
-const E = { src: null, boxes: [], active: -1, mode: 'select', zoom: 1 };
+/* ---------------- 写真の画面 ---------------- */
+// boxes: [{ quad, box, groups, pick, sim, manual }]
+const E = { src: null, mat: null, boxes: [], open: -1, mode: 'pan', zoom: 1, run: 0 };
+
 function startEdit(canvas) {
   E.src = canvas;
+  E.mat?.delete();
+  E.mat = null;
   E.boxes = [];
-  E.active = -1;
+  E.open = -1;
   const p = $('#photo');
   p.width = canvas.width;
   p.height = canvas.height;
   p.getContext('2d').drawImage(canvas, 0, 0);
+  $('#boxes').setAttribute('viewBox', `0 0 ${canvas.width} ${canvas.height}`);
   $('#scan-start').hidden = true;
   $('#edit').hidden = false;
   window.scrollTo(0, 0);
   setZoom(1);
-  setMode('select');
-  drawBoxes();
-  $('#results').innerHTML = '';
-  $('#scan-msg').textContent = 'カードを1枚ずつ、指でなぞって四角く囲んでください（小さいときは 2× / 4× で拡大）';
+  setMode('pan');
+  render();
+  autoDetect();
 }
+
 function setMode(m) {
   E.mode = m;
   $$('#mode button').forEach((b) => b.classList.toggle('on', b.dataset.v === m));
@@ -167,16 +235,154 @@ function setZoom(z) {
   $('#stage-inner').style.width = `${z * 100}%`;
   st.scrollLeft = cx * st.scrollWidth - st.clientWidth / 2;
   st.scrollTop = cy * st.scrollHeight - st.clientHeight / 2;
-  if (z > 1) setMode(E.mode); // そのまま
 }
+
+const level = (b) => (b.pending ? 'pending' : b.sim >= SURE_SIM ? 'sure' : 'unsure');
+
 function drawBoxes(temp) {
-  const W = E.src.width, H = E.src.height;
-  const html = E.boxes
-    .map((b, k) => `<div class="box ${k === E.active ? 'active' : ''}" style="left:${(b.x / W) * 100}%;top:${(b.y / H) * 100}%;width:${(b.w / W) * 100}%;height:${(b.h / H) * 100}%"><b>${k + 1}</b></div>`)
+  const W = E.src.width;
+  const fs = Math.max(14, W / 80);
+  let svg = E.boxes
+    .map((b, k) => {
+      const pts = b.quad.map((p) => p.join(',')).join(' ');
+      const [lx, ly] = b.quad[0];
+      return `<g class="det ${level(b)} ${k === E.open ? 'open' : ''}" data-k="${k}">
+        <polygon points="${pts}" style="stroke-width:${fs / 5}"/>
+        <rect x="${lx}" y="${ly - fs * 1.25}" width="${fs * (String(k + 1).length * 0.65 + 0.7)}" height="${fs * 1.25}" rx="${fs / 5}"/>
+        <text x="${lx + fs * 0.35}" y="${ly - fs * 0.28}" style="font-size:${fs}px">${k + 1}</text>
+      </g>`;
+    })
     .join('');
-  const t = temp ? `<div class="box drawing" style="left:${(temp.x / W) * 100}%;top:${(temp.y / H) * 100}%;width:${(temp.w / W) * 100}%;height:${(temp.h / H) * 100}%"></div>` : '';
-  $('#boxes').innerHTML = html + t;
+  if (temp) svg += `<rect class="drawing" x="${temp.x}" y="${temp.y}" width="${temp.w}" height="${temp.h}" style="stroke-width:${fs / 5}"/>`;
+  $('#boxes').innerHTML = svg;
 }
+
+function thumbOf(b) {
+  const c = document.createElement('canvas');
+  c.width = 92;
+  c.height = 128;
+  const { x, y, w, h } = b.box;
+  c.getContext('2d').drawImage(E.src, x, y, w, h, 0, 0, 92, 128);
+  return c;
+}
+
+// グループ（同じ絵のカードのまとまり）の価格：1種類ならその値段、複数なら幅
+function groupEntries(g) {
+  return g.imgs.flatMap((i) => S.byImg.get(i) || []).sort((a, c) => c.a - a.a);
+}
+function priceText(entries) {
+  if (!entries.length) return '-';
+  const hi = entries[0].a, lo = entries.at(-1).a;
+  return hi === lo ? yen(hi) : `${lo.toLocaleString()}〜${yen(hi)}`;
+}
+
+function render() {
+  drawBoxes();
+  const done = E.boxes.filter((b) => !b.pending && b.groups?.length);
+  const total = done.reduce((s, b) => s + (groupEntries(b.groups[b.pick])[0]?.a || 0), 0);
+  const unsure = done.filter((b) => b.sim < SURE_SIM).length;
+  $('#scan-sum').innerHTML = done.length
+    ? `<b>${done.length}枚</b>${unsure ? `（<span class="unsure-t">要確認 ${unsure}</span>）` : ''}　合計 <b class="total">${yen(total)}</b><div class="note">※同じ絵で種類が違う（未開封など）ものは高いほうで合計</div>`
+    : '';
+  $('#results').innerHTML = E.boxes.map((b, k) => rowHtml(b, k)).join('');
+  $$('#results .row-thumb').forEach((el) => el.replaceWith(thumbOf(E.boxes[+el.dataset.k])));
+}
+
+function rowHtml(b, k) {
+  if (b.pending) return `<div class="srow" data-k="${k}"><span class="num pending">${k + 1}</span><span class="row-thumb" data-k="${k}"></span><div class="note"><span class="spinner"></span> 判定中…</div></div>`;
+  if (!b.groups?.length) return `<div class="srow" data-k="${k}"><span class="num">${k + 1}</span><span class="row-thumb" data-k="${k}"></span><div class="note">見つかりませんでした</div><button class="del" data-del="${k}">消す</button></div>`;
+  const g = b.groups[b.pick];
+  const entries = groupEntries(g);
+  const c0 = entries[0];
+  const head = `<button class="srow ${level(b)}" data-k="${k}">
+      <span class="num">${k + 1}</span>
+      <span class="row-thumb" data-k="${k}"></span>
+      <img class="row-ref" src="${imageUrl(g.imgs[0])}" alt="" loading="lazy">
+      <div class="row-main">
+        <div class="name">${b.sim < SURE_SIM ? '<span class="tag unsure-t">要確認</span>' : ''}${b.pick ? '<span class="tag">手で選択</span>' : ''}${esc(c0.n)}</div>
+        <div class="sub">${esc([c0.m, c0.r].filter(Boolean).join(' / '))}${entries.length > 1 ? `・${entries.length}種類` : ''}</div>
+      </div>
+      <div class="price"><div class="now">${priceText(entries)}</div></div>
+    </button>`;
+  if (k !== E.open) return head;
+  // 開いた行：種類ごとの価格・ほかの候補・消す
+  const others = b.groups
+    .map((og, n) => {
+      if (n === b.pick) return '';
+      const oe = groupEntries(og);
+      return `<button class="alt" data-k="${k}" data-pick="${n}"><img src="${imageUrl(og.imgs[0])}" alt="" loading="lazy"><div><div class="name">${esc(oe[0].n)}</div><div class="sub">${esc([oe[0].m, oe[0].r].filter(Boolean).join(' / '))}</div><div class="now">${priceText(oe)}</div></div><span class="pick">これにする</span></button>`;
+    })
+    .join('');
+  return `${head}<div class="sdetail">
+      ${entries.length > 1 ? '<div class="note">同じ絵で種類が違うカード（未開封・Asia版など）は写真では区別できません。下の値段から選んでください</div>' : ''}
+      ${entries.map((c) => itemHtml(c, `<div class="now">${yen(c.a)}</div>`)).join('')}
+      ${others ? `<details ${b.sim < SURE_SIM ? 'open' : ''}><summary class="note">ちがうときは：ほかの候補</summary><div class="alts">${others}</div></details>` : ''}
+      <button class="del" data-del="${k}">この枠を消す</button>
+    </div>`;
+}
+
+/* ---------------- 自動検出 ---------------- */
+async function autoDetect() {
+  const run = ++E.run;
+  const msg = (t) => ($('#scan-msg').innerHTML = t);
+  try {
+    msg('<span class="spinner"></span> カードを探す準備中…');
+    const { cv } = await loadCvBox();
+    if (run !== E.run) return;
+    msg('<span class="spinner"></span> カードを探しています…');
+    await new Promise((r) => setTimeout(r, 30));
+    const img = E.src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, E.src.width, E.src.height);
+    E.mat = cv.matFromImageData(img);
+    const cands = findCardQuads(cv, img);
+    msg(`<span class="spinner"></span> カードらしい形が ${cands.length} 個。画像認識の準備中…`);
+    const [{ extract, device }, idx] = await Promise.all([loadModel(), loadIndex()]);
+    P.idxNow = idx;
+    // 1つずつ見本と照らし合わせ、カードと判定できたものから順に画面に出す
+    const scored = [];
+    const t0 = performance.now();
+    for (const [n, c] of cands.entries()) {
+      if (run !== E.run) return;
+      // すでに「自信あり」と決まった枠とほぼ重なる候補は飛ばして時間を節約
+      if (scored.some((s) => s.sim >= 0.9 && iou(s.box, c.box) > 0.8)) continue;
+      const rots = c.landscape ? [90, 270] : [0];
+      let best = null;
+      for (const r of rots) {
+        const m = topMatches(idx, await extract(warpQuad(cv, E.mat, c.quad, SIZE, r)), 16);
+        if (!best || m[0].sim > best.sim) best = { ...c, sim: m[0].sim, matches: m, rot: r };
+      }
+      scored.push(best);
+      msg(`<span class="spinner"></span> 判定中… ${n + 1} / ${cands.length}`);
+      if (n % 4 === 3) {
+        showAuto(scored);
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+    showAuto(scored, true);
+    const sec = ((performance.now() - t0) / 1000).toFixed(1);
+    const nUnsure = E.boxes.filter((b) => b.sim < SURE_SIM).length;
+    msg(
+      E.boxes.length
+        ? `${E.boxes.length}枚見つけました（${sec}秒・${device}）。${nUnsure ? '黄色の枠は確かめてください。' : ''}見落としは「＋ 囲んで追加」で足せます`
+        : '⚠️ カードが見つかりませんでした。もう少し近づくか、正面から撮ってください。「＋ 囲んで追加」で手で囲むこともできます',
+    );
+  } catch (e) {
+    console.error(e);
+    msg(`⚠️ ${esc(e.message)}。「＋ 囲んで追加」で手で囲んでください`);
+  }
+}
+
+function showAuto(scored, final = false) {
+  const manual = E.boxes.filter((b) => b.manual);
+  const dets = readingOrder(pickDetections(scored, { minSim: MIN_SIM }));
+  E.boxes = [
+    ...dets.map((d) => ({ quad: d.quad, box: d.box, groups: groupMatches(d.matches, S.byImg, P.idxNow), pick: 0, sim: d.sim })),
+    ...manual,
+  ];
+  if (final) E.open = -1;
+  render();
+}
+
+/* ---------------- 手で囲んで追加 ---------------- */
 function toImg(ev) {
   const r = $('#photo').getBoundingClientRect();
   return {
@@ -185,6 +391,31 @@ function toImg(ev) {
     scale: E.src.width / r.width,
   };
 }
+const rect = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) });
+
+async function addManual(r) {
+  const quad = [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]];
+  const b = { quad, box: r, pending: true, manual: true, pick: 0, sim: 0 };
+  E.boxes.push(b);
+  render();
+  try {
+    const [{ cv }, { extract }, idx] = await Promise.all([loadCvBox(), loadModel(), loadIndex()]);
+    if (!E.mat) E.mat = cv.matFromImageData(E.src.getContext('2d').getImageData(0, 0, E.src.width, E.src.height));
+    // 囲み方のずれに強くするため、少し内側を切ったものでも調べる
+    const inset = (q, f) => {
+      const dx = r.w * f, dy = r.h * f;
+      return [[q[0][0] + dx, q[0][1] + dy], [q[1][0] - dx, q[1][1] + dy], [q[2][0] - dx, q[2][1] - dy], [q[3][0] + dx, q[3][1] - dy]];
+    };
+    const qs = [await extract(warpQuad(cv, E.mat, quad, SIZE)), await extract(warpQuad(cv, E.mat, inset(quad, 0.04), SIZE))];
+    const m = topMatches(idx, qs, 16);
+    Object.assign(b, { pending: false, sim: m[0].sim, groups: groupMatches(m, S.byImg, idx) });
+  } catch (e) {
+    Object.assign(b, { pending: false, groups: [] });
+  }
+  E.open = E.boxes.indexOf(b);
+  render();
+}
+
 function bindStage() {
   const el = $('#stage-inner');
   let start = null;
@@ -195,151 +426,30 @@ function bindStage() {
     ev.preventDefault();
   });
   el.addEventListener('pointermove', (ev) => {
-    if (!start) return;
-    const p = toImg(ev);
-    drawBoxes(rect(start, p));
+    if (start) drawBoxes(rect(start, toImg(ev)));
   });
-  const end = (ev) => {
+  el.addEventListener('pointerup', (ev) => {
     if (!start) return;
     const p = toImg(ev);
     const r = rect(start, p);
     const s = start;
     start = null;
-    if (r.w < 12 * s.scale || r.h < 12 * s.scale) {
-      // タップ：既存の枠を選びなおす
-      const k = E.boxes.findIndex((b) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h);
-      if (k >= 0) {
-        E.active = k;
-        drawBoxes();
-        showResults(k);
-      } else drawBoxes();
-      return;
-    }
-    E.boxes.push({ ...r, result: null });
-    E.active = E.boxes.length - 1;
-    drawBoxes();
-    runMatch(E.active);
-  };
-  el.addEventListener('pointerup', end);
+    if (r.w < 12 * s.scale || r.h < 12 * s.scale) return tapAt(p);
+    setMode('pan');
+    addManual(r);
+  });
   el.addEventListener('pointercancel', () => ((start = null), drawBoxes()));
+  // 見る モードでのタップ：その枠の結果を開く
+  el.addEventListener('click', (ev) => {
+    if (E.mode === 'pan') tapAt(toImg(ev));
+  });
 }
-const rect = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) });
-
-/* ---------------- 照らし合わせ ---------------- */
-// 囲んだ範囲 → SIZE×SIZE の RGB（大きく縮めるときは段階的に縮めてギザギザを防ぐ）
-function cropRgb(b, inset = 0) {
-  const dx = b.w * inset, dy = b.h * inset;
-  let sx = b.x + dx, sy = b.y + dy, sw = b.w - 2 * dx, sh = b.h - 2 * dy;
-  let cur = E.src;
-  let cw = sw, ch = sh;
-  while (cw > SIZE * 2 || ch > SIZE * 2) {
-    const nw = Math.max(SIZE, Math.round(cw / 2)), nh = Math.max(SIZE, Math.round(ch / 2));
-    const t = document.createElement('canvas');
-    t.width = nw;
-    t.height = nh;
-    const g = t.getContext('2d');
-    g.imageSmoothingQuality = 'high';
-    g.drawImage(cur, sx, sy, cw, ch, 0, 0, nw, nh);
-    cur = t;
-    sx = 0;
-    sy = 0;
-    cw = nw;
-    ch = nh;
-  }
-  const t = document.createElement('canvas');
-  t.width = SIZE;
-  t.height = SIZE;
-  const g = t.getContext('2d', { willReadFrequently: true });
-  g.imageSmoothingQuality = 'high';
-  g.drawImage(cur, sx, sy, cw, ch, 0, 0, SIZE, SIZE);
-  const d = g.getImageData(0, 0, SIZE, SIZE).data;
-  const rgb = new Uint8Array(SIZE * SIZE * 3);
-  for (let i = 0, j = 0; i < d.length; i += 4) {
-    rgb[j++] = d[i];
-    rgb[j++] = d[i + 1];
-    rgb[j++] = d[i + 2];
-  }
-  return rgb;
-}
-
-async function runMatch(k) {
-  const b = E.boxes[k];
-  showResults(k, '<span class="spinner"></span> 探しています…');
-  try {
-    const [extract, idx] = await Promise.all([loadModel(), loadIndex()]);
-    // 囲み方のずれに強くするため、少し内側を切ったものでも調べて合計する
-    const qs = [];
-    for (const inset of [0, 0.04]) qs.push(await extract(cropRgb(b, inset)));
-    const { dim, views, ids, vec } = idx;
-    const scores = new Float32Array(ids.length);
-    for (let n = 0; n < ids.length; n++) {
-      let best = -1e9;
-      for (const q of qs) {
-        for (let v = 0; v < views; v++) {
-          const off = (n * views + v) * dim;
-          let s = 0;
-          for (let j = 0; j < dim; j++) s += vec[off + j] * q[j];
-          if (s > best) best = s;
-        }
-      }
-      scores[n] = best;
-    }
-    const order = [...scores.keys()].sort((a, c) => scores[c] - scores[a]).slice(0, 16);
-    // 同じ絵で「未開封／開封／Asia」だけが違うカードは写真では区別できないので、1つの候補にまとめる
-    const groups = [];
-    for (const n of order) {
-      const img = ids[n], sim = scores[n] / QSCALE;
-      const c0 = (S.byImg.get(img) || [])[0];
-      if (!c0) continue;
-      const g = groups.find((g) => g.key === `${c0.n}|${c0.m}` && g.sim - sim < 0.03);
-      if (g) g.imgs.push(img);
-      else groups.push({ key: `${c0.n}|${c0.m}`, sim, imgs: [img] });
-      if (groups.length >= 7) break;
-    }
-    b.result = groups;
-    b.gap = groups.length > 1 ? groups[0].sim - groups[1].sim : 1;
-    console.debug('match', JSON.stringify(groups.slice(0, 3)), b.gap);
-    if (E.active === k) showResults(k);
-  } catch (e) {
-    showResults(k, `⚠️ ${esc(e.message)}`);
-  }
-}
-
-function showResults(k, msg) {
-  const b = E.boxes[k];
-  const thumb = document.createElement('canvas');
-  thumb.width = 92;
-  thumb.height = 128;
-  thumb.getContext('2d').drawImage(E.src, b.x, b.y, b.w, b.h, 0, 0, 92, 128);
-  let html = '';
-  if (msg) html = `<div class="note center">${msg}</div>`;
-  else if (b.result) {
-    html = b.result
-      .map((g, n) => {
-        const entries = g.imgs.flatMap((i) => S.byImg.get(i) || []).sort((a, c) => c.a - a.a);
-        const c0 = entries[0];
-        const shown = new Set(g.imgs);
-        const sameModel = (S.byModel.get(c0.m) || []).filter((x) => !shown.has(x.i)).sort((a, c) => c.a - a.a);
-        return `<div class="cand ${n === 0 ? 'rank1' : ''}">
-          <div class="cand-top">
-            <img src="${imageUrl(g.imgs[0])}" alt="" loading="lazy">
-            <div>
-              <div class="score">${n === 0 ? '🎯 いちばん近い' : `候補${n + 1}`}</div>
-              <div class="name"><b>${esc(c0.n)}</b></div>
-              <div class="note">${esc([c0.m, c0.r].filter(Boolean).join(' / '))}${entries.length > 1 ? `　・同じ絵で${entries.length}種類（未開封など、写真では区別できません）` : ''}</div>
-              ${entries.map((c) => itemHtml(c, `<div class="now">${yen(c.a)}</div>`)).join('')}
-            </div>
-          </div>
-          ${n === 0 && sameModel.length ? `<details><summary class="note">同じ型番のほかの絵柄・種類（${sameModel.length}）</summary>${sameModel.map((c) => itemHtml(c, `<div class="now">${yen(c.a)}</div>`)).join('')}</details>` : ''}
-        </div>`;
-      })
-      .join('');
-    if (b.result[0].sim < 0.55) html = `<div class="note center">⚠️ はっきりしません。枠をカードぴったりに囲みなおすか、2×/4× で拡大・近づいて撮りなおすと当たりやすくなります</div>` + html;
-    else if (b.gap < 0.02) html = `<div class="note center">⚠️ 似ている候補が多いです。上から順に絵を見くらべてください</div>` + html;
-  }
-  $('#results').innerHTML = `<div class="res-h"><span id="thumb"></span><div><b>${k + 1}枚目</b><div class="note">ほかのカードも続けて囲めます。枠をタップすると結果を出しなおします</div></div></div>${html}`;
-  $('#thumb').replaceWith(thumb);
-  $('#scan-msg').textContent = '';
+function tapAt(p) {
+  const k = E.boxes.findIndex((b) => p.x >= b.box.x && p.x <= b.box.x + b.box.w && p.y >= b.box.y && p.y <= b.box.y + b.box.h);
+  if (k < 0) return drawBoxes();
+  E.open = k;
+  render();
+  document.querySelector(`#results [data-k="${k}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
 /* ---------------- ボタン ---------------- */
@@ -353,15 +463,33 @@ function bindUi() {
     if (f) fromFile(f);
   });
   $('#retake').addEventListener('click', () => {
+    E.run++;
     $('#edit').hidden = true;
     $('#scan-start').hidden = false;
   });
   $('#mode').addEventListener('click', (ev) => ev.target.dataset.v && setMode(ev.target.dataset.v));
   $('#zoom').addEventListener('click', (ev) => ev.target.dataset.v && setZoom(+ev.target.dataset.v));
+  $('#results').addEventListener('click', (ev) => {
+    const del = ev.target.closest('[data-del]');
+    if (del) {
+      E.boxes.splice(+del.dataset.del, 1);
+      E.open = -1;
+      return render();
+    }
+    const alt = ev.target.closest('[data-pick]');
+    if (alt) {
+      E.boxes[+alt.dataset.k].pick = +alt.dataset.pick;
+      return render();
+    }
+    if (ev.target.closest('.sdetail')) return; // 中のカード行は app.js が詳細を開く
+    const row = ev.target.closest('.srow');
+    if (row) {
+      const k = +row.dataset.k;
+      E.open = E.open === k ? -1 : k;
+      render();
+    }
+  });
   bindStage();
   // 画面を開いた時点で裏で準備を始めておく（店で待たないように）
-  loadModel().catch(() => {});
-  loadIndex().catch(() => {});
+  warmUp();
 }
-
-export { openDetail };
