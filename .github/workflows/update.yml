@@ -6,6 +6,11 @@ on:
     # 前回の取得から45分たっていなければ取りにいかない（scripts/scrape.js の MIN_AGE_MIN）
     - cron: '7,37 * * * *'
   workflow_dispatch:
+    inputs:
+      skip_scrape:
+        description: 価格の取得をとばして公開だけする（毎時の取得を別の場所でしたあと用）
+        type: boolean
+        default: false
   push:
     branches: [main]
 
@@ -51,7 +56,7 @@ jobs:
       - name: 買取価格を取得
         id: scrape
         # main への push（アプリの修正）のときは、データがあれば取りにいかずに公開しなおすだけ
-        if: github.event_name != 'push' || hashFiles('data/cards.json') == ''
+        if: (github.event_name != 'push' || hashFiles('data/cards.json') == '') && !inputs.skip_scrape
         # サイトに断られたときも、前回のデータで公開は続ける（次の時間にまた取りにいく）
         continue-on-error: true
         env:
