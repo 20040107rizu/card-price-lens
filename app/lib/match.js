@@ -11,8 +11,9 @@ function pop(x) {
 }
 
 // emb.json と emb.bin から照らし合わせ用のデータを作る
+// meta.adj：見本ごとの「当たりやすさ」の補正（店の写真のどれとでも似やすい見本ほど大きい。点数から引く）
 export function makeIndex(meta, buf) {
-  return { ...meta, words: new Uint32Array(buf.buffer ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) : buf) };
+  return { ...meta, adj: meta.adj ? Float32Array.from(meta.adj) : null, words: new Uint32Array(buf.buffer ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) : buf) };
 }
 
 // 符号どうしの一致率（0〜1。関係ない絵どうしでだいたい 0.5）
@@ -26,13 +27,14 @@ const asWords = (code) => new Uint32Array(code.buffer, code.byteOffset, WORDS);
 // idx = makeIndex(...)、codes = 写真の符号（1つか配列）、viewIdx = 使う見本の版
 // 返り値：似ている順の [{ n（見本の番号）, img（画像ID）, sim（一致率） }]
 export function topMatches(idx, codes, viewIdx, k = 16) {
-  const { views, ids, words } = idx;
+  const { views, ids, words, adj } = idx;
   const qs = (Array.isArray(codes) ? codes : [codes]).map(asWords);
   const vs = viewIdx || [...Array(views).keys()];
   const top = [];
   for (let n = 0; n < ids.length; n++) {
     let best = 0;
     for (const q of qs) for (const v of vs) best = Math.max(best, agree(words, (n * views + v) * WORDS, q));
+    if (adj) best -= adj[n];
     if (top.length < k || best > top[top.length - 1].s) {
       top.push({ n, s: best });
       top.sort((a, b) => b.s - a.s);
@@ -47,6 +49,31 @@ export function imageSim(idx, a, b) {
   const pos = (idx._pos ||= new Map(idx.ids.map((id, k) => [id, k])));
   const { views, words } = idx;
   return agree(words, pos.get(a) * views * WORDS, words.subarray(pos.get(b) * views * WORDS, pos.get(b) * views * WORDS + WORDS));
+}
+
+// 見本ごとの「当たりやすさ」：店の写真から切り出した部分（queries）との一致率の上位 K 件の平均。
+// 袋に入ったまま撮った見本などは、どの写真とも似やすく、関係ないカードが寄ってきてしまうので、
+// その分（全体の平均との差の半分）を点数から引く
+export function hubAdjust(idx, queries, queryViews, K = 10, weight = 0.5) {
+  const { views, ids, words } = idx;
+  const qs = queryViews.map((_, i) => queries.subarray(i * WORDS, (i + 1) * WORDS));
+  const r = new Float32Array(ids.length);
+  const top = new Float32Array(K);
+  for (let n = 0; n < ids.length; n++) {
+    top.fill(0);
+    for (let i = 0; i < qs.length; i++) {
+      let best = 0;
+      for (const v of queryViews[i]) best = Math.max(best, agree(words, (n * views + v) * WORDS, qs[i]));
+      if (best > top[K - 1]) {
+        let j = K - 1;
+        while (j > 0 && top[j - 1] < best) (top[j] = top[j - 1]), j--;
+        top[j] = best;
+      }
+    }
+    r[n] = top.reduce((a, b) => a + b, 0) / K;
+  }
+  const mean = r.reduce((a, b) => a + b, 0) / r.length;
+  return Array.from(r, (x) => +(weight * (x - mean)).toFixed(4));
 }
 
 export const SAME_ART = 0.8; // これ以上なら同じ絵（未開封／開封など）とみなす（同じ絵の組は 0.8 以上、関係ない組の 99.9% は 0.64 以下）

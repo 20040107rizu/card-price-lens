@@ -84,6 +84,15 @@ if (process.env.MONTAGE && process.env.IMGDIR) {
 if (process.env.DUMP) {
   await fs.writeFile(process.env.DUMP, JSON.stringify(cards.map((c, k) => {
     const top = c.root != null ? cards[c.root] : c; const card = top.matches ? byImg.get(top.matches[0].img) : null;
-    return { k: k + 1, score: +c.score.toFixed(3), strip: c.stripSim != null ? +c.stripSim.toFixed(3) : (c.coverRight ? "cov" : null), box: [c.vis.x1, c.vis.y1, c.vis.x2, c.vis.y2].map(Math.round), fx: +c.fx.toFixed(3), fy: +c.fy.toFixed(3), guess: card?.n ?? null };
+    return { k: k + 1, score: +c.score.toFixed(3), strip: c.stripSim != null ? +c.stripSim.toFixed(3) : (c.coverRight ? "cov" : null), box: [c.vis.x1, c.vis.y1, c.vis.x2, c.vis.y2].map(Math.round), fx: +c.fx.toFixed(3), fy: +c.fy.toFixed(3), guess: card?.n ?? null, img: card?.i ?? null, sim: +(top.sim ?? 0).toFixed(3) };
   })));
+}
+
+// 切り出した部分の符号を保存（環境変数 DUMPQ があるとき。ハブ補正の調整用）
+if (process.env.DUMPQ) {
+  const ok = cards.filter((c) => c.q);
+  const buf = new Uint8Array(ok.length * ok[0].q.code.length);
+  ok.forEach((c, i) => buf.set(c.q.code, i * c.q.code.length));
+  await fs.writeFile(process.env.DUMPQ + '.bin', buf);
+  await fs.writeFile(process.env.DUMPQ + '.json', JSON.stringify(ok.map((c) => ({ views: c.views, img: c.matches?.[0]?.img, k: cards.indexOf(c) + 1 }))));
 }

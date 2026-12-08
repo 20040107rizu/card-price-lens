@@ -6,6 +6,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import * as T from '@huggingface/transformers';
+import { makeIndex, hubAdjust } from '../app/lib/match.js';
 import { createExtractor, cellMean, imageUrl, SIZE, FEATURE_VERSION, INDEX_VIEWS, CODE_BYTES, PCA_PATH, selftestRgb } from '../app/lib/feature.js';
 
 const DATA_DIR = process.env.DATA_DIR || 'data';
@@ -62,12 +63,12 @@ async function main() {
   const have = new Set(meta.ids);
   const todo = [...new Set(cards.map((c) => c.i).filter((i) => i != null && !have.has(i)))];
   console.log(`特徴あり ${have.size} / 新しく計算 ${todo.length}`);
-  if (!todo.length && meta.selftest) return;
+  if (!todo.length && meta.selftest && meta.adj?.length === meta.ids.length) return;
 
-  const pb = await fs.readFile(new URL(`../app/${PCA_PATH}`, import.meta.url));
-  const pca = new Float32Array(pb.buffer.slice(pb.byteOffset, pb.byteOffset + pb.length));
-  const extract = await createExtractor(T, {}, pca);
-  const selftest = Array.from(cellMean((await extract(selftestRgb())).cells), (x) => +x.toFixed(5));
+  const pb = todo.length || !meta.selftest ? await fs.readFile(new URL(`../app/${PCA_PATH}`, import.meta.url))
+    : null;
+  const extract = pb && (await createExtractor(T, {}, new Float32Array(pb.buffer.slice(pb.byteOffset, pb.byteOffset + pb.length))));
+  const selftest = extract ? Array.from(cellMean((await extract(selftestRgb())).cells), (x) => +x.toFixed(5)) : meta.selftest;
   let done = 0, failed = 0;
   const queue = [...todo];
   async function worker() {
@@ -96,9 +97,14 @@ async function main() {
   const out = new Uint8Array(keep.length * per);
   keep.forEach(([, v], k) => out.set(v, k * per));
   await fs.writeFile(path.join(DATA_DIR, 'emb.bin'), out);
+  const ids = keep.map(([id]) => id);
+  // 当たりやすさの補正（train/hub/ の店の写真の切り出しと比べる）
+  const qb = await fs.readFile(new URL('../train/hub/queries.bin', import.meta.url));
+  const qv = JSON.parse(await fs.readFile(new URL('../train/hub/queries.json', import.meta.url), 'utf8'));
+  const adj = hubAdjust(makeIndex({ views, ids }, out), new Uint32Array(qb.buffer.slice(qb.byteOffset, qb.byteOffset + qb.length)), qv);
   await fs.writeFile(
     path.join(DATA_DIR, 'emb.json'),
-    JSON.stringify({ version: FEATURE_VERSION, bytes: CODE_BYTES, views, ids: keep.map(([id]) => id), selftest }),
+    JSON.stringify({ version: FEATURE_VERSION, bytes: CODE_BYTES, views, ids, selftest, adj }),
   );
   console.log(`保存 ${keep.length} 件（失敗 ${failed}）`);
 }
