@@ -77,3 +77,11 @@ if (process.env.MONTAGE && process.env.IMGDIR) {
   }
   await sharp({ create: { width: cols * cellW, height: Math.ceil(cards.length / cols) * cellH, channels: 3, background: '#111' } }).composite(tiles).png().toFile(process.env.MONTAGE);
 }
+
+// 検出した範囲を保存（環境変数 DUMP があるとき）
+if (process.env.DUMP) {
+  await fs.writeFile(process.env.DUMP, JSON.stringify(cards.map((c, k) => {
+    const top = c.root != null ? cards[c.root] : c; const card = top.matches ? byImg.get(top.matches[0].img) : null;
+    return { k: k + 1, box: [c.vis.x1, c.vis.y1, c.vis.x2, c.vis.y2].map(Math.round), fx: +c.fx.toFixed(3), fy: +c.fy.toFixed(3), guess: card?.n ?? null };
+  })));
+}
