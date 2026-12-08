@@ -48,9 +48,10 @@ async function fetchPage(page) {
       if (!Array.isArray(pp.buyingPrices)) throw new Error('buyingPrices がない');
       return pp;
     } catch (e) {
-      if (attempt >= 4) throw new Error(`page ${page}: ${e.message}`);
-      console.warn(`page ${page} 失敗 (${e.message})、再試行 ${attempt}`);
-      await sleep(5000 * attempt);
+      if (attempt >= 5) throw new Error(`page ${page}: ${e.message}`);
+      console.warn(`page ${page} 失敗 (${e.message.slice(0, 60)})、再試行 ${attempt}`);
+      // 断られたときは少し長めに待つ（30秒・1分・2分・4分）
+      await sleep(30000 * 2 ** (attempt - 1));
     }
   }
 }
@@ -87,6 +88,16 @@ async function main() {
   await fs.mkdir(DATA_DIR, { recursive: true });
   const now = new Date();
   const t = Math.floor(now.getTime() / 1000);
+
+  // 1時間に2回起動するので、前回の取得から MIN_AGE_MIN 分たっていなければ何もしない
+  const minAge = +(process.env.MIN_AGE_MIN || 0);
+  if (minAge) {
+    const m = await readJson('meta.json', {});
+    if (m.fetchedAt && t - m.fetchedAt < minAge * 60) {
+      console.log(`前回の取得から ${Math.round((t - m.fetchedAt) / 60)} 分なので今回は取りにいかない`);
+      return;
+    }
+  }
 
   const first = await fetchPage(1);
   const lastPage = first.lastPage;

@@ -2,7 +2,9 @@ name: 価格を更新して公開
 
 on:
   schedule:
-    - cron: '7 * * * *' # 毎時7分（UTC。混雑する0分をさけている）
+    # 毎時7分と37分。GitHub の定期実行は遅れたり飛ばされたりするので2回にして、
+    # 前回の取得から45分たっていなければ取りにいかない（scripts/scrape.js の MIN_AGE_MIN）
+    - cron: '7,37 * * * *'
   workflow_dispatch:
   push:
     branches: [main]
@@ -52,6 +54,8 @@ jobs:
         if: github.event_name != 'push' || hashFiles('data/cards.json') == ''
         # サイトに断られたときも、前回のデータで公開は続ける（次の時間にまた取りにいく）
         continue-on-error: true
+        env:
+          MIN_AGE_MIN: ${{ github.event_name == 'schedule' && '45' || '0' }}
         run: node scripts/scrape.js
 
       - name: 新しいカード画像の特徴を計算
