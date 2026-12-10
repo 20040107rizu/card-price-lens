@@ -188,3 +188,4 @@ details summary { cursor: pointer; padding: 6px 0; }
 .rank1 { border-color: var(--accent); }
 .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--dim); border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -2px; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.reload-btn { margin-top: 8px; font: inherit; color: #111; background: var(--accent); border: 0; border-radius: 8px; padding: 6px 12px; }

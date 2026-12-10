@@ -48,6 +48,13 @@ const progress = { model: 0, det: 0 };
 function setModelState(html) {
   $('#model-state').innerHTML = html;
 }
+// 準備に失敗したときの表示。メモリ不足は、ページを読みこみ直すと直ることが多い
+function failMsg(what, e) {
+  if (/memory|メモリ/i.test(e?.message || '')) {
+    return `⚠️ スマホのメモリが足りず、${what}の準備ができませんでした。<br>ほかのタブやアプリを閉じてから <button class="reload-btn" onclick="location.reload()">ページを読みこみ直す</button>`;
+  }
+  return `⚠️ ${what}の準備に失敗しました：${esc(e.message)} <button class="reload-btn" onclick="location.reload()">読みこみ直す</button>`;
+}
 function showPrep() {
   const parts = [];
   if (progress.model < 1) parts.push(`画像認識 ${Math.round(progress.model * 100)}%`);
@@ -114,7 +121,7 @@ function loadModel() {
     return { extract: ex, device: 'CPU' };
   })().catch((e) => {
     P.model = null;
-    setModelState(`⚠️ 画像認識の準備に失敗しました：${esc(e.message)}`);
+    setModelState(failMsg('画像認識', e));
     throw e;
   }));
 }
@@ -131,6 +138,7 @@ function loadDetector() {
     showPrep();
     const ort = await import(`${ORT_URL}ort.wasm.min.mjs`);
     ort.env.wasm.wasmPaths = ORT_URL;
+    ort.env.wasm.numThreads = 1; // スマホでメモリを使いすぎないように（このモデルは小さいので1つで十分）
     const buf = await fetch(DET_MODEL).then((r) => {
       if (!r.ok) throw new Error('カード検出AIを読みこめませんでした');
       return r.arrayBuffer();
@@ -143,7 +151,7 @@ function loadDetector() {
     return { ort, session };
   })().catch((e) => {
     P.det = null;
-    setModelState(`⚠️ カード検出の準備に失敗しました：${esc(e.message)}`);
+    setModelState(failMsg('カード検出', e));
     throw e;
   }));
 }
