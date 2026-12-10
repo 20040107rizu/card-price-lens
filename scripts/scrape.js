@@ -124,6 +124,21 @@ async function main() {
   const events = [];
   const firstRun = prevMap.size === 0;
 
+  // 店が同じカードを新しい番号で登録しなおすことがある（名前・型番・レア・説明・画像が全部同じ）。
+  // そのときは「掲載終了＋新着」にせず、同じカードとして続ける（値段が変わっていれば値上がり・値下がり）
+  const sameKey = (c) => [c.n, c.m, c.r, c.x, c.i].join('|');
+  const goneByKey = new Map();
+  for (const old of prevMap.values()) if (!cards.has(old.id)) goneByKey.set(sameKey(old), old);
+  for (const c of cards.values()) {
+    if (prevMap.has(c.id)) continue;
+    const old = goneByKey.get(sameKey(c));
+    if (!old) continue;
+    goneByKey.delete(sameKey(c));
+    prevMap.delete(old.id);
+    prevMap.set(c.id, { ...old, id: c.id });
+    if (history[old.id]) ((history[c.id] = history[old.id]), delete history[old.id]);
+  }
+
   for (const c of cards.values()) {
     const old = prevMap.get(c.id);
     const h = (history[c.id] ||= []);
@@ -149,8 +164,20 @@ async function main() {
   const retired = (prev?.retired || []).filter((c) => t - c.goneAt < KEEP_DAYS * 86400 && !cards.has(c.id));
   for (const g of gone) retired.push({ ...g, goneAt: t });
 
+  // 前に「掲載終了＋新着」と記録してしまった登録しなおし（同じ時刻・同じ中身）を取り消す
+  const newAt = new Map(changes.filter((e) => e.k === 'new').map((e) => [e.id, e.t]));
+  const fixed = new Set();
+  for (const r of [...retired]) {
+    const c = [...cards.values()].find((x) => sameKey(x) === sameKey(r) && newAt.get(x.id) === r.goneAt);
+    if (!c) continue;
+    fixed.add(r.id).add(c.id);
+    retired.splice(retired.indexOf(r), 1);
+    if (history[r.id]) ((history[c.id] = [...history[r.id], ...(history[c.id] || [])]), delete history[r.id]);
+  }
+  if (fixed.size) console.log(`登録しなおしを直した ${fixed.size / 2} 件`);
+
   const cutoff = t - KEEP_DAYS * 86400;
-  const keptChanges = [...changes.filter((e) => e.t >= cutoff), ...events];
+  const keptChanges = [...changes.filter((e) => e.t >= cutoff && !(fixed.has(e.id) && (e.k === 'new' || e.k === 'gone'))), ...events];
 
   const sorted = [...cards.values()].sort((a, b) => b.a - a.a);
   await writeJson('cards.json', { fetchedAt: t, siteUpdatedAt: first.updatedAt, cards: sorted, retired });
