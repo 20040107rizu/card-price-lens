@@ -1,6 +1,6 @@
 {
-  "name": "買取価格ウォッチ",
-  "short_name": "価格ウォッチ",
+  "name": "コツっとApp",
+  "short_name": "コツっとApp",
   "start_url": "./",
   "display": "standalone",
   "background_color": "#14161c",
