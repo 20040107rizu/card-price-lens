@@ -5,7 +5,7 @@
 # 使い方：リポジトリの中で  bash scripts/hourly.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-REPO=20040107rizu/card-price-lens
+REPO=kotsutto/card-price-lens
 export NODE_USE_ENV_PROXY=1   # この環境では Node の通信もプロキシを通す
 
 [ -d node_modules/sharp ] || npm ci --omit=dev --no-audit --no-fund >/dev/null
