@@ -77,6 +77,17 @@ jobs:
           git commit -q -m "data $(date -u +%Y-%m-%dT%H:%MZ)"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" HEAD:refs/heads/data
 
+      - name: 価格が変わったら通知（ntfy。トピック名はリポジトリの Secrets の NTFY_TOPIC）
+        if: steps.scrape.outcome == 'success' || inputs.skip_scrape
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          [ -n "$NTFY_TOPIC" ] || exit 0
+          # 今回取ったデータ（10分以内）に、値上がり・値下がりがあったときだけ
+          if node -e "const m=require('./data/meta.json'),c=require('./data/changes.json');process.exit(Date.now()/1000-m.fetchedAt<600&&c.some((e)=>e.t===m.fetchedAt&&(e.k==='up'||e.k==='down'))?0:1)"; then
+            curl -s -o /dev/null -d "価格が変更されました" "https://ntfy.sh/$NTFY_TOPIC" || true
+          fi
+
       - run: node scripts/build-site.js
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
