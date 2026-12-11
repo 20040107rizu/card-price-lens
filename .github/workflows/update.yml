@@ -11,6 +11,10 @@ on:
         description: 価格の取得をとばして公開だけする（毎時の取得を別の場所でしたあと用）
         type: boolean
         default: false
+      ntfy_test:
+        description: ntfy にテスト通知を1回送る（届くかの確認用）
+        type: boolean
+        default: false
   push:
     branches: [main]
 
@@ -76,6 +80,15 @@ jobs:
           git add -A
           git commit -q -m "data $(date -u +%Y-%m-%dT%H:%MZ)"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" HEAD:refs/heads/data
+
+      - name: ntfy のテスト通知（手動で ntfy_test を選んだときだけ）
+        if: inputs.ntfy_test
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          [ -n "$NTFY_TOPIC" ] || { echo "Secrets に NTFY_TOPIC がない"; exit 1; }
+          code=$(curl -s -o /dev/stderr -w '%{http_code}' -d "テスト通知です（コツっとApp）" "https://ntfy.sh/$NTFY_TOPIC")
+          echo "HTTP $code"; [ "$code" = 200 ]
 
       - name: 価格が変わったら通知（ntfy。トピック名はリポジトリの Secrets の NTFY_TOPIC）
         if: steps.scrape.outcome == 'success' || inputs.skip_scrape
