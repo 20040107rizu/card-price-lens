@@ -3,6 +3,7 @@
 //   data/history.json  … カードごとの価格の推移（値段が変わったときだけ追記）
 //   data/changes.json  … 値上がり・値下がり・新着・掲載終了のログ（直近 KEEP_DAYS 日）
 //   data/meta.json     … 最終取得時刻など
+//   data/runs.json     … 取得のたびの記録（時刻・サイトの更新時刻・変化の件数）。更新が多い時間帯を調べる用
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -192,6 +193,9 @@ async function main() {
     lastChangeAt: events.length ? t : meta.lastChangeAt ?? null,
   });
   const by = events.reduce((o, e) => ((o[e.k] = (o[e.k] || 0) + 1), o), {});
+  const runs = await readJson('runs.json', []);
+  runs.push({ t, site: first.updatedAt ?? null, n: events.length, ...by });
+  await writeJson('runs.json', runs);
   console.log(`変化 ${events.length} 件`, by);
 }
 
